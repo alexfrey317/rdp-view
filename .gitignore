@@ -1,0 +1,8 @@
+ios-core/target/
+windows-bridge/bin/
+windows-bridge/obj/
+ios-app/RDPView.xcodeproj/
+ios-app/build/
+ios-app/Payload/
+RDPView.ipa
+.DS_Store

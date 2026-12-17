@@ -1,0 +1,29 @@
+name: RDPView
+options:
+  bundleIdPrefix: com.alexfrey317
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  RDPView:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alexfrey317.rdpview
+        INFOPLIST_FILE: Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../ios-core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/../ios-core/target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "-lrdpview_core"
+          - "-lresolv"
+        ENABLE_BITCODE: NO
+        SWIFT_VERSION: "5.0"
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: WebKit.framework
