@@ -120,7 +120,7 @@ internal sealed class BridgeSession : IDisposable
         StartMobile();
         HandleMessage(Framing.Encode(FrameType.Data, 0, """{"type":"frame","width":390,"height":840}"""u8));
         var data = _testFrame.Task.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
-        return data.Length > 1000 && data[0] < 2 && data[1] == 0xff && data[2] == 0xd8;
+        return data.Length > 1000 && data[0] < 2 && data.AsSpan(1, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
     }
 
     // ERROR_IO_INCOMPLETE (996) is a pending read, including during Edge startup.

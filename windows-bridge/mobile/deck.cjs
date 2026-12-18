@@ -10,10 +10,12 @@ async function run() {
     const browser = await chromium.launch({
         channel: process.platform === 'win32' ? 'msedge' : 'chrome',
         chromiumSandbox: true, headless: true,
+        // Edge uses the browser's scale for screencast pixels, independently of the emulated page.
+        args: ['--force-device-scale-factor=3'],
     });
     try {
         const context = await browser.newContext({
-            isMobile: true, hasTouch: true, deviceScaleFactor: 2,
+            isMobile: true, hasTouch: true, deviceScaleFactor: 3,
             serviceWorkers: 'block', acceptDownloads: false,
         });
         const page = await context.newPage();
@@ -33,8 +35,7 @@ async function run() {
         let loaded = false;
         const cdp = await context.newCDPSession(page);
         const onDeck = () => page.url().split('#')[0] === origin + '/';
-        let latest, previous, timer, sharp;
-        let movingUntil = 0;
+        let latest, previous, timer, displayScale;
         let waiting = false, refreshAt = 0;
         let writing = Promise.resolve();
         function flush(heartbeat = false) {
@@ -44,7 +45,7 @@ async function run() {
         // One pending request bounds the stream on slow links. Keep only the newest paint.
         async function sendLatest(heartbeat) {
             if (!waiting) return;
-            // Only an already-displayed image can be acknowledged without a JPEG.
+            // Only an already-displayed image can be acknowledged without an image.
             if (!loaded || !onDeck() || (heartbeat && !latest)) {
                 waiting = false;
                 loaded = false;
@@ -52,8 +53,7 @@ async function run() {
                 await reply(2);
                 return;
             }
-            const moving = Date.now() < movingUntil;
-            if (!heartbeat && (!latest || (latest === previous && (moving || sharp) && Date.now() < refreshAt))) return;
+            if (!heartbeat && (!latest || (latest === previous && Date.now() < refreshAt))) return;
             waiting = false;
             clearTimeout(timer);
             try {
@@ -63,22 +63,15 @@ async function run() {
                 });
                 if (!onDeck() || !loaded) throw Error('Left Deck');
                 const image = latest;
-                let jpeg;
-                if (!moving && (!sharp || image !== previous)) {
-                    // High-resolution capture repaints the page. Ignore the intermediate scaled paints.
-                    await cdp.send('Page.stopScreencast');
-                    const still = await page.screenshot({type:'jpeg', quality:93, scale:'device', timeout:3000});
-                    await cdp.send('Page.startScreencast', {format:'jpeg', quality:72});
-                    if (!loaded || !onDeck()) throw Error('Left Deck');
-                    if (!sharp?.equals(still) || Date.now() >= refreshAt) jpeg = still;
-                    sharp = still;
-                } else if (image !== previous || Date.now() >= refreshAt) {
-                    if (image !== previous) sharp = undefined;
-                    jpeg = sharp || Buffer.from(image, 'base64');
+                const changed = image !== previous || Date.now() >= refreshAt;
+                let pixels = changed ? Buffer.from(image, 'base64') : undefined;
+                if (pixels && pixels.length >= 2097152) {
+                    // Photo-heavy pages can exceed the receiver's 2 MiB buffer.
+                    pixels = await page.screenshot({type:'jpeg', quality:75, scale:'css', timeout:3000});
+                    if (!loaded || !onDeck() || pixels.length >= 2097152) throw Error('Invalid fallback image');
                 }
-                if (jpeg && jpeg.length >= 2097152) throw Error('Frame too large');
-                await reply(editing ? 1 : 0, jpeg);
-                if (jpeg) refreshAt = Date.now() + 2000;
+                await reply(editing ? 1 : 0, pixels);
+                if (pixels) refreshAt = Date.now() + 10000;
                 previous = image;
             } catch {
                 loaded = false;
@@ -91,10 +84,12 @@ async function run() {
             latest = data;
             if (waiting) void flush();
         });
-        async function startFrames() {
-            previous = latest = sharp = undefined;
-            movingUntil = 0;
-            await cdp.send('Page.startScreencast', {format:'jpeg', quality:72});
+        async function startFrames(width, height, scale) {
+            previous = latest = undefined;
+            displayScale = scale;
+            await cdp.send('Page.startScreencast', {
+                format:'png', maxWidth:width * scale, maxHeight:height * scale
+            });
         }
         for await (const line of input) {
             const event = JSON.parse(line);
@@ -103,8 +98,6 @@ async function run() {
             const y = clamp(event.y, 0, size.height - 1);
             try {
                 if (loaded && !onDeck()) loaded = false;
-                if (['scroll', 'text', 'backspace', 'tap'].includes(event.type))
-                    movingUntil = Date.now() + 220;
                 if (event.type === 'reload' || event.type === 'frame') {
                     clearTimeout(timer);
                     await writing;
@@ -113,8 +106,9 @@ async function run() {
                     case 'frame': {
                         const width = Math.round(clamp(event.width, 240, 1400));
                         const height = Math.round(clamp(event.height, 120, 1600));
+                        const scale = Math.round(clamp(event.scale ?? 3, 1, 3));
                         const resized = width !== size.width || height !== size.height;
-                        if (!loaded || resized) {
+                        if (!loaded || resized || displayScale !== scale) {
                             await cdp.send('Page.stopScreencast');
                             if (resized) await page.setViewportSize({width, height});
                             if (!loaded) {
@@ -123,11 +117,11 @@ async function run() {
                                     throw Error('Deck unavailable');
                                 loaded = true;
                             }
-                            await startFrames();
+                            await startFrames(width, height, scale);
                         }
                         waiting = true;
                         clearTimeout(timer);
-                        const delay = !latest ? 2500 : sharp ? 400 : Math.max(1, movingUntil - Date.now() + 5);
+                        const delay = latest ? 400 : 2500;
                         timer = setTimeout(() => void flush(true), delay);
                         await flush();
                         break;
@@ -170,10 +164,10 @@ async function run() {
     }
 }
 
-async function reply(status, jpeg = Buffer.alloc(0)) {
+async function reply(status, pixels = Buffer.alloc(0)) {
     const header = Buffer.alloc(5);
-    header.writeUInt32BE(1 + jpeg.length);
+    header.writeUInt32BE(1 + pixels.length);
     header[4] = status;
-    if (!process.stdout.write(Buffer.concat([header, jpeg]))) await once(process.stdout, 'drain');
+    if (!process.stdout.write(Buffer.concat([header, pixels]))) await once(process.stdout, 'drain');
 }
 run().catch(() => process.exit(1));

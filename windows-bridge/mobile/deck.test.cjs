@@ -6,6 +6,7 @@ const { readFileSync } = require('node:fs');
 const { once } = require('node:events');
 
 test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout: 30000}, async t => {
+    let noise = false;
     let redirect = false;
     let redirected = false;
     const server = http.createServer((req, res) => {
@@ -15,6 +16,20 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             return res.end();
         }
         res.setHeader('Content-Type', 'text/html');
+        if (noise) {
+            return res.end(`<meta name="viewport" content="width=device-width">
+                <div id="app"><canvas id="deckbtn" width="1170" height="2550" style="width:390px;height:850px"></canvas></div>
+                <script>
+                    const ctx = document.querySelector('canvas').getContext('2d');
+                    const image = ctx.createImageData(1170,2550);
+                    for (let i=0;i<image.data.length;i+=4) {
+                        const v = Math.random()*16777216;
+                        image.data[i]=v&255; image.data[i+1]=(v>>8)&255;
+                        image.data[i+2]=v>>16; image.data[i+3]=255;
+                    }
+                    ctx.putImageData(image,0,0);
+                </script>`);
+        }
         res.end(`<meta name="viewport" content="width=device-width">
             <body style="height:2400px;background:linear-gradient(white,gray)">
             <div id="app"><input id="deckbtn" style="width:200px;height:80px;font-size:24px"></div>`);
@@ -28,8 +43,8 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     const send = command => child.stdin.write(JSON.stringify(command) + '\n');
     const stream = child.stdout[Symbol.asyncIterator]();
     let width;
-    async function frame(status, command) {
-        send({type:'frame', width:390, height:850});
+    async function frame(status, command, viewport = {}) {
+        send({type:'frame', width:390, height:850, ...viewport});
         if (command) send(command);
         let buf = Buffer.alloc(0);
         while (buf.length < 4 || buf.length < buf.readUInt32BE() + 4) {
@@ -38,15 +53,17 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             buf = Buffer.concat([buf, value]);
         }
         assert.equal(buf[4], status);
-        if (buf.length > 5) {
-            const sof = buf.indexOf(Buffer.from([0xff, 0xc0]), 5);
-            assert.ok(sof >= 5, 'JPEG start of frame');
-            width = buf.readUInt16BE(sof + 7);
+        if (noise) {
+            assert.ok(buf.length < 2097156);
+            assert.equal(buf.readUInt16BE(5), 0xffd8, 'oversized PNG falls back to bounded JPEG');
+        } else if (buf.length > 5) {
+            assert.equal(buf.toString('ascii', 6, 9), 'PNG');
+            width = buf.readUInt32BE(21);
         }
         return buf.length;
     }
     assert.ok(await frame(0) > 1000);
-    assert.equal(width, 780, 'initial image uses two pixels per point');
+    assert.equal(width, 1170, 'initial image uses three pixels per point');
     assert.equal(await frame(0), 5, 'unchanged screen returns a heartbeat');
     await frame(1, {type:'tap', x:30, y:30});
     send({type:'text', text:'hello'});
@@ -61,12 +78,18 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
         bytes += length;
     }
     t.diagnostic('Scroll input to image (ms) ' + Math.round((performance.now() - start)/10));
-    t.diagnostic('Mean JPEG bytes ' + Math.round(bytes/10));
-    assert.equal(width, 390, 'scrolling uses smaller images');
-    for (let attempt = 0; width !== 780 && attempt < 5; attempt++) await frame(1);
-    assert.equal(width, 780, 'text sharpens after the gesture stops');
+    t.diagnostic('Mean PNG bytes ' + Math.round(bytes/10));
+    assert.equal(width, 1170, 'scrolling preserves sharp text');
     send({type:'reload'});
     assert.ok(await frame(0) > 1000);
+    await frame(0, null, {width:850, height:390, scale:3});
+    assert.equal(width, 2550, 'landscape retains full width');
+    await frame(0, null, {scale:2});
+    assert.equal(width, 780, '2x displays receive only the pixels they need');
+    noise = true;
+    send({type:'reload'});
+    await frame(0);
+    noise = false;
     redirect = true;
     send({type:'reload'});
     assert.equal(await frame(2), 5);

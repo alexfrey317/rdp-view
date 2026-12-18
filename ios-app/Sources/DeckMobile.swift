@@ -55,7 +55,8 @@ struct DeckMobile: View {
                     if ContinuousClock.now >= deadline {
                         if waiting { failed = true }
                         waiting = true
-                        Self.send(["type": "frame", "width": Int(bounds.size.width), "height": Int(bounds.size.height)])
+                        Self.send(["type": "frame", "width": Int(bounds.size.width),
+                                   "height": Int(bounds.size.height), "scale": scale])
                         deadline = .now + .seconds(12)
                     }
                     // Request the next paint before decoding this one off the UI thread.
