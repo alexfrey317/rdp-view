@@ -100,7 +100,9 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     send({type:'reload'});
     await frame(3, null, {localList:true});
     const tap = {type:'tap', x:20, y:1280, listHeight:1312};
-    assert.ok(await frame(0, tap, {localList:true}) > 5);
+    send(tap);
+    send(tap);
+    assert.ok(await frame(0, null, {localList:true}) > 5, 'queued double tap opens the dialog only once');
     assert.equal(await frame(0, tap, {localList:true}), 5, 'stale tap cannot hit the dialog');
     await frame(3, {type:'tap',x:20,y:300,listHeight:0}, {localList:true});
     assert.equal(width, 1170);
