@@ -19,6 +19,8 @@ void rdpview_click(uint16_t x, uint16_t y);
 void rdpview_key(uint8_t code, uint8_t modifier, uint8_t extended);
 uint8_t rdpview_text(const char *text);
 
+uint8_t rdpview_deck_input(const char *input);
+size_t rdpview_deck_frame(uint8_t *dst, size_t capacity);
 void rdpview_set_target_port(uint16_t remote_target_port);
 uint16_t rdpview_local_port(void);
 char *rdpview_status(void);

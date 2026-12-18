@@ -31,7 +31,12 @@ pub struct ConnectParams {
     pub remote_target_port: u16,
 }
 
+pub const DECK: u16 = 3191;
+
 pub struct SessionHandle {
+    pub deck_frame: Mutex<Option<Vec<u8>>>,
+    pub deck_input: mpsc::Sender<Vec<u8>>,
+    deck_events: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     pub desktop: Option<Desktop>,
     local_port: AtomicU16,
     status: Mutex<String>,
@@ -41,7 +46,11 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn new(initial_target_port: u16, desktop: Option<Desktop>) -> Arc<Self> {
+        let (deck_input, events) = mpsc::channel(64);
         Arc::new(Self {
+            deck_frame: Mutex::new(None),
+            deck_input,
+            deck_events: Mutex::new(Some(events)),
             desktop,
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
@@ -112,6 +121,8 @@ fn build_config(params: &ConnectParams) -> Config {
         client_build: 0,
         client_name: if params.desktop {
             "rdpview-deck"
+        } else if params.remote_target_port == DECK {
+            "rdpview-mobile"
         } else {
             "rdpview-ios"
         }
@@ -170,7 +181,8 @@ async fn run_session_inner(
     handle: Arc<SessionHandle>,
     mut events: mpsc::Receiver<Vec<FastPathInputEvent>>,
 ) -> Result<(), String> {
-    let listener = if params.desktop {
+    let deck = params.remote_target_port == DECK;
+    let listener = if params.desktop || deck {
         None
     } else {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -293,7 +305,7 @@ async fn run_session_inner(
             }
         }
     }
-    let listener = listener.ok_or("missing listener")?;
+    let mut deck_events = handle.deck_events.lock().unwrap().take().unwrap();
     handle.set_status("waiting for windows bridge");
 
     let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
@@ -304,7 +316,10 @@ async fn run_session_inner(
 
     loop {
         tokio::select! {
-            accepted = listener.accept(), if dvc_channel_id.is_some() => {
+            Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() => {
+                let _ = out_frame_tx.send(Frame { kind: FrameType::Data, stream_id: 0, payload });
+            }
+            accepted = async { listener.as_ref().unwrap().accept().await }, if !deck && dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
                     let _ = sock.set_nodelay(true);
                     let sid = next_stream_id.fetch_add(1, Ordering::SeqCst);
@@ -367,6 +382,14 @@ async fn run_session_inner(
                         handle.set_status("waiting for windows bridge");
                         if let Ok(mut map) = streams.lock() {
                             map.clear();
+                        }
+                    }
+                    DvcEvent::Frame(frame) if deck => {
+                        if frame.kind == FrameType::Close {
+                            return Err("Deck renderer unavailable".into());
+                        }
+                        if frame.kind == FrameType::Data && frame.stream_id == 0 && frame.payload.len() <= 2097152 {
+                            *handle.deck_frame.lock().unwrap() = Some(frame.payload);
                         }
                     }
                     DvcEvent::Frame(frame) => {

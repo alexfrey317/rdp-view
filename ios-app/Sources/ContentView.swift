@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @State private var deck = false
+    @AppStorage("mobile_deck") private var deck = true
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var login = Login()
     @State private var saved = false
@@ -95,19 +95,15 @@ struct ContentView: View {
                         Text("Deck").tag(true)
                         Text("Progress").tag(false)
                     }.pickerStyle(.segmented)
-                    if deck {
-                        Text("Deck’s mobile site isn’t available on the local bridge. No desktop will open.")
+                    if !voiceOver {
+                        Text("Tap with two fingers for reload and disconnect.")
                             .font(.footnote).foregroundStyle(.secondary)
-                    } else {
-                        if !voiceOver {
-                            Text("Tap with two fingers for reload and disconnect.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Button(action: connect) {
-                            Text("Connect to Progress").font(.headline).frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
                     }
+                    Button(action: connect) {
+                        Text(deck ? "Connect to Deck" : "Connect to Progress")
+                            .font(.headline).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
                     if saved {
                         Button("Forget sign-in", role: .destructive) {
                             do {
@@ -142,25 +138,30 @@ struct ContentView: View {
             }
         }
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
-                       username: login.username, password: login.password, desktop: false)
+                       username: login.username, password: login.password, deck: deck)
         if !saved { login.password = "" }
     }
 
     @ViewBuilder
     private var workspace: some View {
-        if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
-            VStack(spacing: 0) {
-                if voiceOver {
-                    Button("Connection options") { options = true }.frame(minHeight: 44)
-                }
+        VStack(spacing: 0) {
+            if voiceOver {
+                Button("Connection options") { options = true }.frame(minHeight: 44)
+            }
+            if bridge.deck {
+                DeckMobile(showOptions: { options = true }, disconnect: bridge.disconnect)
+            } else if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
                 WebAppView(url: url, showOptions: { options = true }, disconnect: bridge.disconnect)
                     .id(bridge.reloadToken)
             }
-            .confirmationDialog("Connection", isPresented: $options) {
-                Button("Reload") { bridge.reloadToken = UUID() }
-                Button("Disconnect", role: .destructive) { bridge.disconnect() }
-            }
-            .onDisappear { options = false }
         }
+        .confirmationDialog("Connection", isPresented: $options) {
+            Button("Reload") {
+                if bridge.deck { DeckMobile.send(["type": "reload"]) }
+                else { bridge.reloadToken = UUID() }
+            }
+            Button("Disconnect", role: .destructive) { bridge.disconnect() }
+        }
+        .onDisappear { options = false }
     }
 }

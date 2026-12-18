@@ -6,17 +6,17 @@ final class RdpBridge: ObservableObject {
     @Published var localPort: UInt16 = 0
     @Published var reloadToken = UUID()
 
-    private(set) var desktop = false
+    private(set) var deck = false
     private var timer: Timer?
 
     // Keep the web view mounted across a temporary virtual channel interruption.
     var hasWorkspace: Bool {
-        if desktop { return status == "ready" }
+        if deck { return status == "ready" }
         return localPort != 0 && (status == "ready" || status == "waiting for windows bridge")
     }
 
-    func connect(host: String, port: UInt16, domain: String, username: String, password: String, desktop: Bool) {
-        self.desktop = desktop
+    func connect(host: String, port: UInt16, domain: String, username: String, password: String, deck: Bool) {
+        self.deck = deck
         status = "connecting"
         localPort = 0
 
@@ -24,7 +24,7 @@ final class RdpBridge: ObservableObject {
             username.withCString { u in
                 password.withCString { p in
                     domain.withCString { d in
-                        rdpview_start(h, port, u, p, d, 3190, desktop ? 1 : 0)
+                        rdpview_start(h, port, u, p, d, deck ? 3191 : 3190, 0)
                     }
                 }
             }
@@ -56,7 +56,7 @@ final class RdpBridge: ObservableObject {
             let next = String(cString: raw)
             if status != next { status = next }
         }
-        if !desktop && status == "ready" && localPort == 0 {
+        if !deck && status == "ready" && localPort == 0 {
             localPort = rdpview_local_port()
         }
     }

@@ -131,3 +131,38 @@ pub extern "C" fn rdpview_stop() {
         h.stop();
     }
 }
+
+/// # Safety
+/// Input must point to a NUL-terminated UTF-8 command.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdpview_deck_input(input: *const c_char) -> u8 {
+    let command = cstr_to_string(input);
+    if command.is_empty() || command.len() > 32768 {
+        return 0;
+    }
+    let guard = CURRENT.lock().unwrap();
+    guard
+        .as_ref()
+        .is_some_and(|h| h.deck_input.try_send(command.into_bytes()).is_ok()) as u8
+}
+
+/// # Safety
+/// The caller must provide capacity writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdpview_deck_frame(dst: *mut u8, capacity: usize) -> usize {
+    let guard = CURRENT.lock().unwrap();
+    let Some(handle) = guard.as_ref() else {
+        return 0;
+    };
+    let mut frame = handle.deck_frame.lock().unwrap();
+    let Some(bytes) = frame.as_ref() else {
+        return 0;
+    };
+    if dst.is_null() || capacity < bytes.len() {
+        return 0;
+    }
+    let size = bytes.len();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, size) };
+    *frame = None;
+    size
+}
