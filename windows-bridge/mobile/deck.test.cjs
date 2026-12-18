@@ -22,7 +22,7 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             <section id="view-tasks" style="height:calc(100vh - 48px);overflow:auto">
             <div style="height:1200px;background:linear-gradient(gray,white)"></div>
             <button class="newwrap" style="height:64px;position:sticky;bottom:0" onclick="document.querySelector('#sheet').hidden=false">Open</button>
-            </section><div id="sheet" hidden style="position:fixed;inset:0;background:blue"></div></div>`);
+            </section><div id="sheet" hidden onclick="this.hidden=true" style="position:fixed;inset:0;background:blue"></div></div>`);
         if (noise) {
             return res.end(`<meta name="viewport" content="width=device-width">
                 <div id="app"><canvas id="deckbtn" width="1170" height="2550" style="width:390px;height:850px"></canvas></div>
@@ -99,7 +99,10 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     tasks = true;
     send({type:'reload'});
     await frame(3, null, {localList:true});
-    await frame(0, {type:'tap',x:20,y:1280}, {localList:true});
+    const tap = {type:'tap', x:20, y:1280, listHeight:1312};
+    assert.ok(await frame(0, tap, {localList:true}) > 5);
+    assert.equal(await frame(0, tap, {localList:true}), 5, 'stale tap cannot hit the dialog');
+    await frame(3, {type:'tap',x:20,y:300,listHeight:0}, {localList:true});
     assert.equal(width, 1170);
     tasks = false;
     noise = true;

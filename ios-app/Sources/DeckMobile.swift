@@ -146,7 +146,8 @@ private final class DeckInputView: UIImageView, UIKeyInput {
                 guard point.y >= top && point.y < fullHeight - bottom else { return }
             }
         }
-        DeckMobile.send(["type": "tap", "x": point.x, "y": point.y])
+        DeckMobile.send(["type": "tap", "x": point.x, "y": point.y,
+                         "listHeight": bands == nil ? 0 : Int(fullHeight.rounded())])
     }
 
     private let list = UIScrollView()
@@ -157,7 +158,6 @@ private final class DeckInputView: UIImageView, UIKeyInput {
     private var bands: (CGFloat, CGFloat)?
 
     func display(_ frame: UIImage, pinned: (CGFloat, CGFloat)?) {
-        if bands == nil { list.contentOffset = .zero }
         fullHeight = frame.size.height
         bands = pinned
         image = pinned == nil ? frame : nil

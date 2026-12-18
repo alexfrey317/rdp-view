@@ -174,7 +174,13 @@ async function run() {
                             await reply(0);
                         }
                         break;
-                    case 'tap': if (loaded) await page.touchscreen.tap(x, y); break;
+                    case 'tap': {
+                        // A double tap can straddle a switch to a sheet or a different view.
+                        const listHeight = size.height === viewport?.height ? 0 : size.height;
+                        if (loaded && (!localList || event.listHeight === listHeight))
+                            await page.touchscreen.tap(x, y);
+                        break;
+                    }
                     case 'scroll':
                         if (loaded) {
                             await cdp.send('Input.dispatchMouseEvent', {
