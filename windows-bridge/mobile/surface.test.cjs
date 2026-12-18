@@ -51,17 +51,21 @@ test('Deck mobile display with the real frontend', {skip: !root, timeout:30000},
     const errors = [], requests = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('request', r => requests.push(r.url()));
-    await page.exposeFunction('requestFrame', async event => {
-        if (event.error) { errors.push('display failure'); return ''; }
-        const start = performance.now();
-        const token = require('node:crypto').randomBytes(16);
-        child.stdin.write(JSON.stringify({...event,type:'surface',token:token.toString('hex')})+'\n');
+    async function roundTrip(event) {
+        child.stdin.write(JSON.stringify(event)+'\n');
         let buf = Buffer.alloc(0);
         while (buf.length < 4 || buf.length < buf.readUInt32BE()+4) {
             const {value,done} = await stream.next();
             assert.ok(!done);
             buf = Buffer.concat([buf,value]);
         }
+        return buf;
+    }
+    await page.exposeFunction('requestFrame', async event => {
+        if (event.error) { errors.push('display failure'); return ''; }
+        const start = performance.now();
+        const token = require('node:crypto').randomBytes(16);
+        const buf = await roundTrip({...event,type:'surface',token:token.toString('hex')});
         assert.equal(buf[4],6);
         assert.deepEqual(buf.subarray(5,21),token);
         if (event.action) t.diagnostic(event.action.kind+' '+buf.length+' bytes '+Math.round(performance.now()-start)+' ms');
@@ -109,6 +113,14 @@ test('Deck mobile display with the real frontend', {skip: !root, timeout:30000},
     await page.waitForSelector('#tasks .row.open');
     await task.tap();
     await page.waitForSelector('#tasks .row:not(.open)');
+    await page.evaluate(() => stopped = true);
+    await page.waitForFunction(() => !busy);
+    const viewport = {width:390, height:850};
+    const image = await roundTrip({...viewport,type:'frame',scale:3});
+    assert.equal(image.toString('ascii',6,9),'PNG');
+    const again = await roundTrip({...viewport,type:'surface',fresh:true,token:'af'.repeat(16)});
+    assert.equal(again[4],6);
+    assert.ok(JSON.parse(again.subarray(21)).css.includes('#app'));
     assert.deepEqual(errors,[]);
     assert.deepEqual(requests,[], 'the phone makes no network requests');
 });
