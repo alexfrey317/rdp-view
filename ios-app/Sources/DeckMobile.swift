@@ -185,6 +185,12 @@ private final class DeckInputView: UIImageView, UIKeyInput {
             part.layer.contentsRect = CGRect(x: 0, y: y / height, width: 1, height: part.bounds.height / height)
         }
         list.contentSize = rows.bounds.size
+        if !list.isDragging && !list.isDecelerating {
+            let bottomOffset = max(0, list.contentSize.height - list.bounds.height)
+            if list.contentOffset.y > bottomOffset {
+                list.contentOffset = CGPoint(x: 0, y: bottomOffset)
+            }
+        }
     }
 
     private var lastScroll: TimeInterval = 0
