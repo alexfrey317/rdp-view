@@ -49,6 +49,7 @@ async function run() {
         let localList = false, oversizedView;
         let chatWindow = false, ack, lastPixels;
         let navigation = false, preview;
+        let surfaceMode = false, lastSurface;
         // Deck's own gesture delegates to goBack(), which also knows whether
         // the Deck screen was opened from a task or from the task list.
         function backAction(commit = false) {
@@ -264,6 +265,24 @@ async function run() {
                 format:'png', maxWidth:width * scale, maxHeight:height * scale
             });
         }
+        async function loadDeck() {
+            const response = await page.goto(origin, {timeout: 6000});
+            if (!response.ok() || !await page.locator('#app #deckbtn').count())
+                throw Error('Deck unavailable');
+            await page.addStyleTag({content:'#mlist::-webkit-scrollbar{display:none}*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}'});
+            // The regular one-second poll is fine while idle. During a live
+            // turn reuse Deck's coalescing refresh, only for the visible chat.
+            await page.evaluate(() => {
+                if (typeof refresh !== 'function' || typeof ui === 'undefined' ||
+                    typeof mobile === 'undefined') return;
+                setInterval(() => {
+                    if (ui.view === 'task' && ui.mobile && !ui.busy &&
+                        mobile.live?.working && document.querySelector('#mlist')?.clientHeight)
+                        refresh();
+                }, 250);
+            });
+            loaded = true;
+        }
         for await (const line of input) {
             const event = JSON.parse(line);
             const size = page.viewportSize();
@@ -271,12 +290,43 @@ async function run() {
             const y = clamp(event.y, 0, size.height - 1);
             try {
                 if (loaded && !onDeck()) loaded = false;
-                if (event.type === 'reload' || event.type === 'frame') {
+                if (event.type === 'reload' || event.type === 'frame' || event.type === 'surface') {
                     clearTimeout(timer);
                     await writing;
                 }
                 switch (event.type) {
+                    case 'surface': {
+                        const width = Math.round(clamp(event.width, 240, 1400));
+                        const height = Math.round(clamp(event.height, 120, 1600));
+                        if (!surfaceMode) {
+                            waiting = loaded = false;
+                            await cdp.send('Page.stopScreencast');
+                            surfaceMode = true;
+                        }
+                        const fresh = !loaded || event.fresh === true;
+                        if (size.width !== width || size.height !== height)
+                            await page.setViewportSize({width, height});
+                        if (fresh) {
+                            lastSurface = undefined;
+                            await loadDeck();
+                        }
+                        const state = await page.evaluate(require('./surface.cjs'), {action:event.action, fresh});
+                        if (!onDeck()) throw Error('Left Deck');
+                        const body = state && JSON.stringify(state);
+                        if (body && body !== lastSurface) {
+                            let data = Buffer.from(body);
+                            if (event.gzip && data.length > 1024) {
+                                const compressed = require('node:zlib').gzipSync(data, {level: 2});
+                                data = Buffer.from('!' + compressed.toString('base64'));
+                            }
+                            if (data.length >= 2097152) throw Error('Layout too large');
+                            await reply(6, data);
+                            lastSurface = body;
+                        } else await reply(6);
+                        break;
+                    }
                     case 'frame': {
+                        if (surfaceMode) surfaceMode = loaded = false;
                         const width = Math.round(clamp(event.width, 240, 1400));
                         const height = Math.round(clamp(event.height, 120, 1600));
                         const scale = Math.round(clamp(event.scale ?? 3, 1, 3));
@@ -299,24 +349,7 @@ async function run() {
                             const initialHeight = keepingChat ? Math.max(height, Math.min(
                                 height + (height < 640 ? 420 : 1350), Math.floor(10500000 / (width * scale ** 2)))) : height;
                             await page.setViewportSize({width, height:initialHeight});
-                            if (!loaded) {
-                                const response = await page.goto(origin, {timeout: 6000});
-                                if (!response.ok() || !await page.locator('#app #deckbtn').count())
-                                    throw Error('Deck unavailable');
-                                await page.addStyleTag({content:'#mlist::-webkit-scrollbar{display:none}*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}'});
-                                // The regular one-second poll is fine while idle. During a live
-                                // turn reuse Deck's coalescing refresh, only for the visible chat.
-                                await page.evaluate(() => {
-                                    if (typeof refresh !== 'function' || typeof ui === 'undefined' ||
-                                        typeof mobile === 'undefined') return;
-                                    setInterval(() => {
-                                        if (ui.view === 'task' && ui.mobile && !ui.busy &&
-                                            mobile.live?.working && document.querySelector('#mlist')?.clientHeight)
-                                            refresh();
-                                    }, 250);
-                                });
-                                loaded = true;
-                            }
+                            if (!loaded) await loadDeck();
                             await startFrames(width, initialHeight, scale, keepingChat);
                         }
                         waiting = true;
@@ -407,7 +440,7 @@ async function run() {
             } catch {
                 if (['shift', 'tap', 'back'].includes(event.type)) writing = Promise.resolve();
                 loaded = false;
-                if (event.type === 'frame' || waiting) {
+                if (event.type === 'surface' || event.type === 'frame' || waiting) {
                     waiting = false;
                     clearTimeout(timer);
                     await reply(2);

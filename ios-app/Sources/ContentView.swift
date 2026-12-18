@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var saved = false
     @State private var remember = true
     @State private var notice = ""
+    @AppStorage("deck_image_view") private var images = false
     @State private var options = false
     @State private var loaded = false
     @Environment(\.scenePhase) private var phase
@@ -149,7 +150,13 @@ struct ContentView: View {
                 Button("Connection options") { options = true }.frame(minHeight: 44)
             }
             if bridge.deck {
-                DeckMobile(showOptions: { options = true }, disconnect: bridge.disconnect)
+                if images {
+                    DeckMobile(showOptions: { options = true }, disconnect: bridge.disconnect)
+                } else {
+                    DeckWebView(showOptions: { options = true }, disconnect: bridge.disconnect,
+                                useImages: { images = true })
+                        .id(bridge.reloadToken)
+                }
             } else if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
                 WebAppView(url: url, showOptions: { options = true }, disconnect: bridge.disconnect)
                     .id(bridge.reloadToken)
@@ -157,8 +164,11 @@ struct ContentView: View {
         }
         .confirmationDialog("Connection", isPresented: $options) {
             Button("Reload") {
-                if bridge.deck { DeckMobile.send(["type": "reload"]) }
+                if bridge.deck && images { DeckMobile.send(["type": "reload"]) }
                 else { bridge.reloadToken = UUID() }
+            }
+            if bridge.deck {
+                Button(images ? "Use mobile view" : "Use image view") { images.toggle() }
             }
             Button("Disconnect", role: .destructive) { bridge.disconnect() }
         }
