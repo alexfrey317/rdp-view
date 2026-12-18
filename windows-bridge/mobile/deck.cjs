@@ -35,7 +35,8 @@ async function run() {
         let loaded = false;
         const cdp = await context.newCDPSession(page);
         const onDeck = () => page.url().split('#')[0] === origin + '/';
-        let latest, previous, timer, displayScale;
+        let latest, previous, timer, displayScale, viewport;
+        let localList = false, tooLarge = false;
         let waiting = false, refreshAt = 0;
         let writing = Promise.resolve();
         function flush(heartbeat = false) {
@@ -57,20 +58,43 @@ async function run() {
             waiting = false;
             clearTimeout(timer);
             try {
-                const editing = await page.evaluate(() => {
+                const layout = await page.evaluate(local => {
                     const e = document.activeElement;
-                    return e.isContentEditable || e.matches('textarea,input:not([type=checkbox]):not([type=file])');
-                });
+                    const editing = e.isContentEditable || e.matches('textarea,input:not([type=checkbox]):not([type=file])');
+                    const list = document.querySelector('#view-tasks');
+                    const footer = list?.querySelector('.newwrap');
+                    if (!local || editing || !footer?.offsetHeight || document.querySelector('#sheet:not([hidden]), #toast.on'))
+                        return {editing};
+                    const top = Math.round(list.getBoundingClientRect().top);
+                    const bottom = footer.offsetHeight;
+                    const height = list.scrollHeight > list.clientHeight
+                        ? top + list.scrollHeight : Math.ceil(footer.getBoundingClientRect().bottom);
+                    return {editing, top, bottom, height};
+                }, localList && !tooLarge);
                 if (!onDeck() || !loaded) throw Error('Left Deck');
+                const {editing, top, bottom, height} = layout;
+                const expand = height > viewport.height && top > 0 && top < 256 && bottom < 256 &&
+                    height <= 3200 && height * viewport.width * displayScale ** 2 <= 12000000;
+                const target = expand ? height : viewport.height;
+                if (page.viewportSize().height !== target) {
+                    await resize(target);
+                    return;
+                }
                 const image = latest;
                 const changed = image !== previous || Date.now() >= refreshAt;
                 let pixels = changed ? Buffer.from(image, 'base64') : undefined;
+                if (expand && pixels && pixels.length + 3 > 2097152) {
+                    tooLarge = true;
+                    await resize(viewport.height);
+                    return;
+                }
                 if (pixels && pixels.length >= 2097152) {
                     // Photo-heavy pages can exceed the receiver's 2 MiB buffer.
                     pixels = await page.screenshot({type:'jpeg', quality:75, scale:'css', timeout:3000});
                     if (!loaded || !onDeck() || pixels.length >= 2097152) throw Error('Invalid fallback image');
                 }
-                await reply(editing ? 1 : 0, pixels);
+                if (expand && pixels) await reply(3, Buffer.concat([Buffer.from([top, bottom]), pixels]));
+                else await reply(editing ? 1 : 0, pixels);
                 if (pixels) refreshAt = Date.now() + 10000;
                 previous = image;
             } catch {
@@ -81,9 +105,22 @@ async function run() {
         cdp.on('Page.screencastFrame', ({data, sessionId}) => {
             cdp.send('Page.screencastFrameAck', {sessionId}).catch(() => {});
             if (!loaded || !onDeck()) return;
+            // Edge may still deliver the previous viewport immediately after a resize.
+            const size = page.viewportSize();
+            const png = Buffer.from(data.slice(0, 32), 'base64');
+            if (png.readUInt32BE(16) !== size.width * displayScale ||
+                png.readUInt32BE(20) !== size.height * displayScale) return;
             latest = data;
             if (waiting) void flush();
         });
+        async function resize(height) {
+            await cdp.send('Page.stopScreencast');
+            await page.setViewportSize({width: viewport.width, height});
+            await startFrames(viewport.width, height, displayScale);
+            waiting = true;
+            timer = setTimeout(() => void flush(true), 2500);
+            if (latest) void flush();
+        }
         async function startFrames(width, height, scale) {
             previous = latest = undefined;
             displayScale = scale;
@@ -107,14 +144,18 @@ async function run() {
                         const width = Math.round(clamp(event.width, 240, 1400));
                         const height = Math.round(clamp(event.height, 120, 1600));
                         const scale = Math.round(clamp(event.scale ?? 3, 1, 3));
-                        const resized = width !== size.width || height !== size.height;
+                        const resized = width !== viewport?.width || height !== viewport?.height || localList !== !!event.localList;
+                        viewport = {width, height};
+                        localList = !!event.localList;
                         if (!loaded || resized || displayScale !== scale) {
                             await cdp.send('Page.stopScreencast');
-                            if (resized) await page.setViewportSize({width, height});
+                            tooLarge = false;
+                            await page.setViewportSize(viewport);
                             if (!loaded) {
                                 const response = await page.goto(origin, {timeout: 6000});
                                 if (!response.ok() || !await page.locator('#app #deckbtn').count())
                                     throw Error('Deck unavailable');
+                                await page.addStyleTag({content:'*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}'});
                                 loaded = true;
                             }
                             await startFrames(width, height, scale);

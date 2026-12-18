@@ -6,6 +6,7 @@ const { readFileSync } = require('node:fs');
 const { once } = require('node:events');
 
 test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout: 30000}, async t => {
+    let tasks = false;
     let noise = false;
     let redirect = false;
     let redirected = false;
@@ -16,6 +17,12 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             return res.end();
         }
         res.setHeader('Content-Type', 'text/html');
+        if (tasks) return res.end(`<meta name="viewport" content="width=device-width">
+            <body style="margin:0"><div id="app"><header id="deckbtn" style="height:48px"></header>
+            <section id="view-tasks" style="height:calc(100vh - 48px);overflow:auto">
+            <div style="height:1200px;background:linear-gradient(gray,white)"></div>
+            <button class="newwrap" style="height:64px;position:sticky;bottom:0" onclick="document.querySelector('#sheet').hidden=false">Open</button>
+            </section><div id="sheet" hidden style="position:fixed;inset:0;background:blue"></div></div>`);
         if (noise) {
             return res.end(`<meta name="viewport" content="width=device-width">
                 <div id="app"><canvas id="deckbtn" width="1170" height="2550" style="width:390px;height:850px"></canvas></div>
@@ -53,7 +60,10 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             buf = Buffer.concat([buf, value]);
         }
         assert.equal(buf[4], status);
-        if (noise) {
+        if (status === 3) {
+            assert.deepEqual([...buf.subarray(5,7)], [48,64]);
+            assert.equal(buf.readUInt32BE(27), 1312 * 3);
+        } else if (noise) {
             assert.ok(buf.length < 2097156);
             assert.equal(buf.readUInt16BE(5), 0xffd8, 'oversized PNG falls back to bounded JPEG');
         } else if (buf.length > 5) {
@@ -86,6 +96,12 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     assert.equal(width, 2550, 'landscape retains full width');
     await frame(0, null, {scale:2});
     assert.equal(width, 780, '2x displays receive only the pixels they need');
+    tasks = true;
+    send({type:'reload'});
+    await frame(3, null, {localList:true});
+    await frame(0, {type:'tap',x:20,y:1280}, {localList:true});
+    assert.equal(width, 1170);
+    tasks = false;
     noise = true;
     send({type:'reload'});
     await frame(0);
