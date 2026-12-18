@@ -6,6 +6,8 @@ const { readFileSync } = require('node:fs');
 const { once } = require('node:events');
 
 test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout: 30000}, async t => {
+    let compact = false;
+    let chat = false;
     let tasks = false;
     let noise = false;
     let redirect = false;
@@ -17,6 +19,28 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             return res.end();
         }
         res.setHeader('Content-Type', 'text/html');
+        if (compact) return res.end(`<meta name="viewport" content="width=device-width">
+            <body style="margin:0"><div id="app"><header id="deckbtn" style="height:80px"></header>
+            <section id="mlist" style="height:calc(100vh - 180px);overflow:auto">
+            <div style="height:1100px;margin-bottom:20px;background:linear-gradient(white,gray)">Chat</div>
+            </section></div>`);
+        if (chat) return res.end(`<meta name="viewport" content="width=device-width">
+            <body style="margin:0"><div id="app"><header id="deckbtn" style="height:80px">Header</header>
+            <section id="mlist" style="height:calc(100vh - 180px);overflow:auto">
+            <div style="height:9000px;background:linear-gradient(silver,white)">
+            ${Array.from({length:150}, (_,i)=>'<div style="height:60px">Message '+i+' from your agent</div>').join('')}
+            </div></section><textarea style="width:300px;height:74px;font-size:20px"></textarea></div>
+            <script>
+                mlist.scrollTop=mlist.scrollHeight;
+                document.querySelector('textarea').oninput = event => {
+                    if (event.target.value.length !== 6) return;
+                    const row = document.createElement('div');
+                    row.style.height = '100px';
+                    row.textContent = 'New message';
+                    mlist.append(row);
+                    mlist.scrollTop = mlist.scrollHeight;
+                };
+            </script>`);
         if (tasks) return res.end(`<meta name="viewport" content="width=device-width">
             <body style="margin:0"><div id="app"><header id="deckbtn" style="height:48px"></header>
             <section id="view-tasks" style="height:calc(100vh - 48px);overflow:auto">
@@ -49,7 +73,9 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     t.after(() => child.stdin.end());
     const send = command => child.stdin.write(JSON.stringify(command) + '\n');
     const stream = child.stdout[Symbol.asyncIterator]();
-    let width;
+    let contentHeight = 9000;
+    let width, ack = 0, image, above, below, pane, prefix;
+
     async function frame(status, command, viewport = {}) {
         send({type:'frame', width:390, height:850, ...viewport});
         if (command) send(command);
@@ -59,8 +85,27 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             assert.ok(!done, 'renderer exited');
             buf = Buffer.concat([buf, value]);
         }
+        if (status === 'settle') {
+            assert.ok([0,132].includes(buf[4]));
+            status = buf[4];
+        }
         assert.equal(buf[4], status);
-        if (status === 3) {
+        if (status === 132 || status === 133) {
+            const base = buf.readUInt32BE(9);
+            prefix = buf.readUInt32BE(13);
+            assert.equal(base, prefix ? ack : 0);
+            ack = buf.readUInt32BE(5);
+            assert.equal(buf.readUInt16BE(17), 80);
+            assert.equal(buf.readUInt16BE(19), 100);
+            pane = buf.readUInt32BE(21);
+            above = buf.readUInt32BE(25);
+            below = buf.readUInt32BE(29);
+            image = Buffer.concat([prefix ? image.subarray(0,prefix) : Buffer.alloc(0), buf.subarray(33)]);
+            assert.equal(image.toString('ascii',1,4), 'PNG');
+            const height = compact ? 1300 : viewport.height === 470 ? 890 : 2200;
+            assert.equal(image.readUInt32BE(20), height * 3);
+            assert.equal(above + below, contentHeight - (height - 180));
+        } else if (status === 3) {
             assert.deepEqual([...buf.subarray(5,7)], [48,64]);
             assert.equal(buf.readUInt32BE(27), 1312 * 3);
         } else if (noise) {
@@ -108,6 +153,40 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     assert.equal(width, 1170);
     assert.ok(await frame(0, {type:'tap',x:20,y:1280}, {localList:true}) > 5, 'legacy taps still work');
     tasks = false;
+    chat = true;
+    send({type:'reload'});
+    const conversation = (status, command, base = ack) =>
+        frame(status, command, {localList:true, chatWindow:true, ack:base});
+    await conversation(132);
+    assert.equal(below, 0);
+    const shift = {type:'shift',pane,above,dy:-650};
+    await conversation(132, shift);
+    assert.equal(below, 499, 'window shift leaves room outside both prefetch zones');
+    await conversation('settle', shift);
+    assert.equal(below, 499, 'duplicate shift ignored');
+    assert.equal(await conversation(0), 5, 'no transfer after settling');
+    await conversation(132, {...shift, above, latest:true});
+    assert.equal(below, 0);
+    await conversation(133, {type:'tap',pane,above,x:40,y:2140,listHeight:2200});
+    const bytesTyped = await conversation(133, {type:'text',text:'hello'});
+    assert.ok(prefix > 0, 'typing reuses the acknowledged PNG prefix');
+    t.diagnostic('Typing bytes ' + bytesTyped + ' of ' + image.length);
+    const original = image;
+    await conversation(133, null, 0);
+    assert.equal(prefix, 0, 'missing acknowledgement forces a self-contained frame');
+    assert.ok(image.equals(original), 'reconstructed PNG matches a full resend');
+    contentHeight += 100;
+    await conversation(133, {type:'text',text:'!'});
+    assert.equal(below, 0, 'conversation follows appended messages');
+    await frame(133, null, {height:470, chatWindow:true, localList:true, ack});
+    assert.equal(prefix, 0, 'keyboard resize resets the image base');
+    chat = false;
+    compact = true;
+    contentHeight = 1120;
+    send({type:'reload'});
+    await conversation(132);
+    assert.equal(above + below, 0, 'a short chat fits exactly including trailing margin');
+    compact = false;
     noise = true;
     send({type:'reload'});
     await frame(0);
