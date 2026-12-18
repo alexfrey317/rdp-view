@@ -39,6 +39,15 @@ internal static class Program
     private static bool IsAppSession(string client) =>
         Matches(Info.ConnectState) && Matches(Info.ClientProtocolType) && Matches(Info.ClientName, client);
 
+    // What the last connection was, kept next to the exe: "rdp" for a desktop RDP client or the phone, else "console".
+    private static string StatePath => Path.Combine(AppContext.BaseDirectory, "last-connect.txt");
+    private static string Recall() => File.Exists(StatePath) ? File.ReadAllText(StatePath) : "";
+    private static void Remember(string kind) => File.WriteAllText(StatePath, kind);
+
+    // An RDP client has its own monitors, so it always gets the layout. At the console the windows are only
+    // put back after an RDP or phone connection, so a layout you made by hand is left alone.
+    internal static bool ShouldArrange(bool rdp, string last) => rdp || last == "rdp";
+
     private static bool IsPhoneSession() => IsAppSession(Phone) || IsAppSession(OldDeck);
 
     private static int Main(string[] args)
@@ -47,7 +56,8 @@ internal static class Program
             return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldDeck) &&
                 !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
                 !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) &&
-                WindowLayout.SelfTest() ? 0 : 1;
+                ShouldArrange(true, "") && ShouldArrange(false, "rdp") && !ShouldArrange(false, "console") &&
+                !ShouldArrange(false, "") && WindowLayout.SelfTest() ? 0 : 1;
 
         if (args.Contains("--arrange")) // for a shortcut, and for testing outside an RDP session
         {
@@ -57,10 +67,14 @@ internal static class Program
 
         if (!IsPhoneSession())
         {
-            // An ordinary RDP client: put the windows back where they belong.
-            if (Matches(Info.ConnectState) && Matches(Info.ClientProtocolType)) WindowLayout.Arrange();
+            if (!Matches(Info.ConnectState)) return 0;
+            var rdp = Matches(Info.ClientProtocolType);
+            if (ShouldArrange(rdp, Recall())) WindowLayout.Arrange();
+            Remember(rdp ? "rdp" : "console");
             return 0;
         }
+
+        Remember("rdp");
 
         using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
             "--ports=3190,3191");
