@@ -102,7 +102,7 @@ private struct WebPage: UIViewRepresentable {
         }
 
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            completion(false)
+            if (error as NSError).code != NSURLErrorCancelled { completion(false) }
         }
 
         func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
