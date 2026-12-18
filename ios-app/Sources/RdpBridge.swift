@@ -10,23 +10,12 @@ final class RdpBridge: ObservableObject {
     private var timer: Timer?
 
     var connectionError: String {
-        if deck {
-            switch status {
-            case "error: Deck bridge timeout": return "Deck couldn’t reconnect to the Windows bridge."
-            case "error: Deck renderer unavailable": return "The Deck renderer stopped on Windows."
-            case let s where s.hasPrefix("error: active_stage"):
-                return "Deck disconnected while reading the RDP display."
-            case let s where s.hasPrefix("error: read_pdu") || s.hasPrefix("error: tls write"):
-                return "The RDP connection to Deck was interrupted."
-            default: break
-            }
-        }
+        if status.hasPrefix("error: loopback bind") { return "Another app on this iPhone is using Deck’s port." }
         return "Connection failed. Check your VPN, workstation and sign-in."
     }
 
     // Keep the web view mounted across a temporary virtual channel interruption.
     var hasWorkspace: Bool {
-        if deck { return status == "ready" }
         return localPort != 0 && (status == "ready" || status == "waiting for windows bridge")
     }
 
@@ -71,7 +60,7 @@ final class RdpBridge: ObservableObject {
             let next = String(cString: raw)
             if status != next { status = next }
         }
-        if !deck && status == "ready" && localPort == 0 {
+        if status == "ready" && localPort == 0 {
             localPort = rdpview_local_port()
         }
     }

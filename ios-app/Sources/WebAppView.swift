@@ -3,6 +3,7 @@ import WebKit
 
 struct WebAppView: View {
     let url: URL
+    let name: String
     let showOptions: () -> Void
     let disconnect: () -> Void
     @State private var loading = true
@@ -20,13 +21,13 @@ struct WebAppView: View {
 
             if loading {
                 VStack(spacing: 16) {
-                    ProgressView("Opening Progress…")
+                    ProgressView("Opening \(name)…")
                     Button("Disconnect", action: disconnect)
                 }
             } else if failed {
                 VStack(spacing: 16) {
                     Image(systemName: "wifi.exclamationmark").font(.largeTitle)
-                    Text("Progress didn’t finish loading.").font(.headline)
+                    Text("\(name) didn’t finish loading.").font(.headline)
                     Button("Try again") {
                         loading = true
                         failed = false

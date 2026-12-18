@@ -34,9 +34,6 @@ pub struct ConnectParams {
 pub const DECK: u16 = 3191;
 
 pub struct SessionHandle {
-    pub deck_frame: Mutex<Option<Vec<u8>>>,
-    deck_input: mpsc::Sender<Vec<u8>>,
-    deck_events: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     pub desktop: Option<Desktop>,
     local_port: AtomicU16,
     status: Mutex<String>,
@@ -46,11 +43,7 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn new(initial_target_port: u16, desktop: Option<Desktop>) -> Arc<Self> {
-        let (deck_input, events) = mpsc::channel(64);
         Arc::new(Self {
-            deck_frame: Mutex::new(None),
-            deck_input,
-            deck_events: Mutex::new(Some(events)),
             desktop,
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
@@ -75,17 +68,6 @@ impl SessionHandle {
 
     pub fn set_target_port(&self, port: u16) {
         self.target_port.store(port, Ordering::SeqCst);
-    }
-
-    pub fn try_deck_input(&self, command: Vec<u8>) -> bool {
-        let status = self.status.lock().unwrap();
-        *status == "ready" && self.deck_input.try_send(command).is_ok()
-    }
-
-    fn reset_deck(&self, commands: &mut mpsc::Receiver<Vec<u8>>) {
-        self.set_status("waiting for windows bridge");
-        while commands.try_recv().is_ok() {}
-        *self.deck_frame.lock().unwrap() = None;
     }
 
     pub fn stop(&self) {
@@ -192,13 +174,23 @@ async fn run_session_inner(
     handle: Arc<SessionHandle>,
     mut events: mpsc::Receiver<Vec<FastPathInputEvent>>,
 ) -> Result<(), String> {
-    let deck = params.remote_target_port == DECK;
-    let listener = if params.desktop || deck {
+    let listener = if params.desktop {
         None
     } else {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("loopback bind: {e}"))?;
+        // Deck only answers requests whose Host is its own port, so mirror that port here.
+        let local = if params.remote_target_port == DECK { DECK } else { 0 };
+        let mut tries = 0;
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", local)).await {
+                Ok(listener) => break listener,
+                // A session that was just stopped may still be releasing the port.
+                Err(_) if tries < 40 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(format!("loopback bind: {e}")),
+            }
+        };
         let port = listener
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?
@@ -316,7 +308,6 @@ async fn run_session_inner(
             }
         }
     }
-    let mut deck_events = handle.deck_events.lock().unwrap().take().unwrap();
     handle.set_status("waiting for windows bridge");
 
     let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
@@ -324,20 +315,10 @@ async fn run_session_inner(
         Arc::new(Mutex::new(HashMap::new()));
     let next_stream_id = Arc::new(AtomicU32::new(1));
     let mut dvc_channel_id: Option<u32> = None;
-    let bridge_timeout = std::time::Duration::from_secs(25);
-    // Initial Windows logon may take longer. Bound only recovery after a channel closes.
-    let mut deadline = tokio::time::Instant::now();
-    let mut recovering_deck = false;
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline), if recovering_deck => {
-                return Err("Deck bridge timeout".into());
-            }
-            Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() && out_frame_rx.is_empty() => {
-                let _ = out_frame_tx.send(Frame { kind: FrameType::Data, stream_id: 0, payload });
-            }
-            accepted = async { listener.as_ref().unwrap().accept().await }, if !deck && dvc_channel_id.is_some() => {
+            accepted = async { listener.as_ref().unwrap().accept().await }, if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
                     let _ = sock.set_nodelay(true);
                     let sid = next_stream_id.fetch_add(1, Ordering::SeqCst);
@@ -395,29 +376,11 @@ async fn run_session_inner(
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
-                    DvcEvent::Closed if deck => {
-                        // A reconnect gets a new renderer. Discard any gestures meant for the old one.
-                        if dvc_channel_id.take().is_some() && !recovering_deck {
-                            recovering_deck = true;
-                            deadline = tokio::time::Instant::now() + bridge_timeout;
-                        }
-                        handle.reset_deck(&mut deck_events);
-                        while out_frame_rx.try_recv().is_ok() {}
-                    }
                     DvcEvent::Closed => {
                         dvc_channel_id = None;
                         handle.set_status("waiting for windows bridge");
                         if let Ok(mut map) = streams.lock() {
                             map.clear();
-                        }
-                    }
-                    DvcEvent::Frame(frame) if deck => {
-                        if frame.kind == FrameType::Close {
-                            return Err("Deck renderer unavailable".into());
-                        }
-                        if frame.kind == FrameType::Data && frame.stream_id == 0 && frame.payload.len() <= 2097152 {
-                            recovering_deck = false;
-                            *handle.deck_frame.lock().unwrap() = Some(frame.payload);
                         }
                     }
                     DvcEvent::Frame(frame) => {
@@ -473,27 +436,5 @@ async fn run_session_inner(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deck_reconnect_drops_old_input_and_frames() {
-        let handle = SessionHandle::new(DECK, None);
-        let mut commands = handle.deck_events.lock().unwrap().take().unwrap();
-        handle.set_status("ready");
-        *handle.deck_frame.lock().unwrap() = Some(vec![1, 2, 3]);
-        assert!(handle.try_deck_input(vec![42]));
-        handle.reset_deck(&mut commands);
-        assert_eq!(handle.status(), "waiting for windows bridge");
-        assert!(!handle.try_deck_input(vec![3]));
-        assert!(commands.try_recv().is_err());
-        assert!(handle.deck_frame.lock().unwrap().is_none());
-        handle.set_status("ready");
-        assert!(handle.try_deck_input(vec![7]));
-        assert_eq!(commands.try_recv().unwrap(), vec![7]);
     }
 }

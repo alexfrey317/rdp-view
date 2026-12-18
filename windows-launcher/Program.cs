@@ -49,7 +49,7 @@ internal static class Program
         if (!IsAppSession(client)) return 0;
 
         using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
-            client == Deck ? "--deck-mobile" : "--ports=3190");
+            client == Deck ? "--ports=3191" : "--ports=3190");
         while (!bridge.WaitForExit(1000))
         {
             if (IsAppSession(client)) continue;

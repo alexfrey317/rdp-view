@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
@@ -88,47 +87,11 @@ internal sealed class BridgeSession : IDisposable
         _allowedPorts = allowedPorts;
     }
 
-    private Channel<byte[]>? _mobile;
-    private bool _firstImage = true;
-
-    // Only record lifecycle events and error codes. Never log input or page content.
-    private void TraceMobile(string stage)
-    {
-        if (_mobile == null || _channel == IntPtr.Zero) return;
-        try
-        {
-            var path = Path.Combine(AppContext.BaseDirectory, "mobile-status.log");
-            if (new FileInfo(path) is { Exists: true, Length: > 65536 }) File.Delete(path);
-            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {stage}\n");
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-    }
-
-    private TaskCompletionSource<byte[]>? _testFrame;
-
-    private void StartMobile()
-    {
-        _mobile = Channel.CreateBounded<byte[]>(128);
-        TraceMobile("channel opened");
-        _ = RenderDeckAsync(_mobile.Reader, _cts.Token);
-    }
-
-    internal bool CheckMobile()
-    {
-        _testFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        StartMobile();
-        HandleMessage(Framing.Encode(FrameType.Data, 0, """{"type":"frame","width":390,"height":840}"""u8));
-        var data = _testFrame.Task.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
-        return data.Length > 1000 && data[0] < 2 && data.AsSpan(1, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
-    }
-
-    // ERROR_IO_INCOMPLETE (996) is a pending read, including during Edge startup.
+    // ERROR_IO_INCOMPLETE (996) is a pending read.
     internal static bool RetryRead(int error) => error is 995 or 996 or 1460;
 
-    public void Run(bool deck)
+    public void Run()
     {
-        if (deck) StartMobile();
         var pduBuf = new byte[65536];
         using var msgBuf = new MemoryStream();
 
@@ -138,7 +101,6 @@ internal sealed class BridgeSession : IDisposable
             {
                 var err = Marshal.GetLastWin32Error();
                 if (RetryRead(err)) continue;
-                TraceMobile($"channel read error {err}");
                 Console.WriteLine($"[bridge] channel closed (win32 err={err})");
                 break;
             }
@@ -150,7 +112,6 @@ internal sealed class BridgeSession : IDisposable
             {
                 msgBuf.SetLength(0);
             }
-            if (deck && msgBuf.Length + read > 33000) break;
             msgBuf.Write(pduBuf, WtsApi.CHANNEL_PDU_HEADER_SIZE, (int)read - WtsApi.CHANNEL_PDU_HEADER_SIZE);
 
             if ((flags & WtsApi.CHANNEL_FLAG_LAST) != 0)
@@ -165,17 +126,6 @@ internal sealed class BridgeSession : IDisposable
     {
         if (!Framing.TryDecode(raw, out var type, out var streamId, out var payload))
         {
-            return;
-        }
-
-        if (_mobile != null)
-        {
-            if (type == FrameType.Data && streamId == 0 && !payload.Contains((byte)10) &&
-                !payload.Contains((byte)13))
-            {
-                try { _mobile.Writer.WriteAsync(payload.ToArray(), _cts.Token).AsTask().GetAwaiter().GetResult(); }
-                catch (ChannelClosedException) { _cts.Cancel(); }
-            }
             return;
         }
 
@@ -204,77 +154,6 @@ internal sealed class BridgeSession : IDisposable
                 if (_streams.TryGetValue(streamId, out var stream))
                     stream.Writer.TryComplete();
                 break;
-        }
-    }
-
-    private async Task RenderDeckAsync(ChannelReader<byte[]> input, CancellationToken token)
-    {
-        var node = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo(node, "deck.cjs")
-            {
-                WorkingDirectory = Path.Combine(AppContext.BaseDirectory, "mobile"),
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true,
-            }
-        };
-        try
-        {
-            process.Start();
-            TraceMobile("renderer started");
-            using var registration = token.Register(() =>
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
-            });
-            // A frame may wait for the next browser paint. Keep forwarding input meanwhile.
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var send = WriteInputAsync(input, process.StandardInput.BaseStream, stop.Token);
-            var receive = ReadImagesAsync(process.StandardOutput.BaseStream, stop.Token);
-            await Task.WhenAny(send, receive);
-            stop.Cancel();
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            await Task.WhenAll(send, receive);
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            if (!token.IsCancellationRequested)
-            {
-                TraceMobile($"renderer error {ex.GetType().Name} {ex.HResult}");
-                SendFrame(FrameType.Close, 0, []);
-            }
-        }
-        finally
-        {
-            _mobile?.Writer.TryComplete();
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-        }
-    }
-
-    private async Task WriteInputAsync(ChannelReader<byte[]> input, Stream writer, CancellationToken token)
-    {
-        await foreach (var command in input.ReadAllAsync(token))
-        {
-            await writer.WriteAsync(command, token);
-            await writer.WriteAsync(new byte[] { 10 }, token);
-            await writer.FlushAsync(token);
-        }
-    }
-
-    private async Task ReadImagesAsync(Stream reader, CancellationToken token)
-    {
-        var header = new byte[4];
-        while (!token.IsCancellationRequested)
-        {
-            await reader.ReadExactlyAsync(header, token);
-            int length = BinaryPrimitives.ReadInt32BigEndian(header);
-            if (length is < 1 or > 2097152) throw new InvalidDataException();
-            var pixels = new byte[length];
-            await reader.ReadExactlyAsync(pixels, token);
-            SendFrame(FrameType.Data, 0, pixels);
         }
     }
 
@@ -325,27 +204,17 @@ internal sealed class BridgeSession : IDisposable
 
     private void SendFrame(FrameType type, uint streamId, ReadOnlySpan<byte> payload)
     {
-        if (_channel == IntPtr.Zero)
-        {
-            _testFrame?.TrySetResult(payload.ToArray());
-            return;
-        }
+        if (_channel == IntPtr.Zero) return; // self-test
         var frame = Framing.Encode(type, streamId, payload);
         lock (_writeLock)
         {
             if (_cts.IsCancellationRequested) return;
-            bool ok = WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out var written);
-            if (_mobile != null && (!ok || written != frame.Length || _firstImage))
-            {
-                TraceMobile($"write {type} {written}/{frame.Length} error {(ok ? 0 : Marshal.GetLastWin32Error())}");
-                _firstImage = false;
-            }
+            WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out _);
         }
     }
 
     public void Dispose()
     {
-        TraceMobile("channel disposed");
         _cts.Cancel();
         lock (_writeLock)
         {
@@ -366,11 +235,6 @@ internal static class Program
             return RunSelfTest();
         }
 
-        if (args.Contains("--check-mobile"))
-        {
-            using var session = new BridgeSession(IntPtr.Zero, []);
-            return session.CheckMobile() ? 0 : 1;
-        }
         var ports = ParseAllowedPorts(args);
         Console.WriteLine($"[bridge] waiting for RDP DVC '{ChannelName}' (allowed localhost ports: {string.Join(", ", ports)})");
 
@@ -389,7 +253,7 @@ internal static class Program
 
             Console.WriteLine($"[bridge] attached to DVC '{ChannelName}'");
             using var session = new BridgeSession(handle, ports);
-            session.Run(args.Contains("--deck-mobile"));
+            session.Run();
             Thread.Sleep(500);
         }
     }
@@ -419,7 +283,7 @@ internal static class Program
 
     private static int RunSelfTest()
     {
-        // The first Deck render can outlast the read timeout. A disconnected pipe is terminal.
+        // A pending read is retried. A disconnected pipe is terminal.
         if (!BridgeSession.RetryRead(996) || BridgeSession.RetryRead(233)) return 1;
         var payload = Encoding.UTF8.GetBytes("3190");
         var encoded = Framing.Encode(FrameType.Open, 42, payload);

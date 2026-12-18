@@ -12,19 +12,6 @@ for project in windows-bridge windows-launcher; do
     DOTNET_ROLL_FORWARD=Major dotnet run --project "$project" -- --self-test
 done
 
-DECK_STATIC="${DECK_STATIC:-../deck/internal/web/static}"
-if [[ ! -f "$DECK_STATIC/index.html" ]]; then
-    echo "Set DECK_STATIC to Deck's internal/web/static directory." >&2
-    exit 1
-fi
-DECK_STATIC=$(cd "$DECK_STATIC" && pwd)
-export DECK_STATIC
-(
-    cd windows-bridge/mobile
-    npm ci --ignore-scripts --no-audit --no-fund
-    node --test --test-concurrency=1 deck.test.cjs surface.test.cjs
-)
-
 if [[ $# -eq 1 ]]; then
     repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
     main=$(gh api "repos/$repo/commits/main" --jq .sha)
