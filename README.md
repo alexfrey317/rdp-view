@@ -16,4 +16,8 @@ Run both executables with `--self-test`. With Deck running, `RdpViewBridge.exe -
 
 ## iPhone
 
+Pushes never start the macOS workflow. Run `./check` from the repository root to test Rust, both Windows programs and the mobile renderer locally. Use Bash, Rust, the .NET SDK, Node.js 22 or later, and Chrome (Edge on Windows). The checks expect Deck alongside this checkout. Set `DECK_STATIC` for a different location.
+
+When you need an installable build, commit and push to `main`, then run `./check --build-ipa`. It repeats the local checks and uses GitHub CLI to request one macOS build of `main`. The workflow reuses compiled Rust dependencies when the runner architecture, compiler and Cargo dependency files match.
+
 The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.
