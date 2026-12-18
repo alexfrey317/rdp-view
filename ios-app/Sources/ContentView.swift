@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var notice = ""
     @State private var options = false
     @State private var loaded = false
+    @State private var wasReady = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -41,6 +42,8 @@ struct ContentView: View {
                 notice = "Couldn’t read Keychain. Sign in again."
             }
         }
+        .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
+        .onChange(of: phase) { resume(active: $0 == .active) }
         .overlay {
             if phase != .active { Color(uiColor: .systemBackground).ignoresSafeArea() }
         }
@@ -121,6 +124,17 @@ struct ContentView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    // iOS drops the session while the app is in the background. Bring it back without a tap,
+    // but only after a session that worked, so a rejected password is never retried.
+    private func resume(active: Bool) {
+        if bridge.status == "ready" { wasReady = true }
+        if bridge.status == "idle" { wasReady = false }
+        guard wasReady, saved, active,
+              bridge.status == "disconnected" || bridge.status.hasPrefix("error") else { return }
+        wasReady = false
+        connect()
     }
 
     private func connect() {
