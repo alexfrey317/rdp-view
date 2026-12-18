@@ -104,6 +104,7 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     assert.equal(await frame(0, tap, {localList:true}), 5, 'stale tap cannot hit the dialog');
     await frame(3, {type:'tap',x:20,y:300,listHeight:0}, {localList:true});
     assert.equal(width, 1170);
+    assert.ok(await frame(0, {type:'tap',x:20,y:1280}, {localList:true}) > 5, 'legacy taps still work');
     tasks = false;
     noise = true;
     send({type:'reload'});

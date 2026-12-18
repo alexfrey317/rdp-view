@@ -177,7 +177,7 @@ async function run() {
                     case 'tap': {
                         // A double tap can straddle a switch to a sheet or a different view.
                         const listHeight = size.height === viewport?.height ? 0 : size.height;
-                        if (loaded && (!localList || event.listHeight === listHeight))
+                        if (loaded && (!localList || event.listHeight === undefined || event.listHeight === listHeight))
                             await page.touchscreen.tap(x, y);
                         break;
                     }
