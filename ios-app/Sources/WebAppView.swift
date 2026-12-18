@@ -3,13 +3,15 @@ import WebKit
 
 struct WebAppView: View {
     let url: URL
+    let showOptions: () -> Void
+    let disconnect: () -> Void
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
 
     var body: some View {
         ZStack {
-            WebPage(url: url) { success in
+            WebPage(url: url, showOptions: showOptions) { success in
                 loading = false
                 failed = !success
             }
@@ -17,7 +19,10 @@ struct WebAppView: View {
             .opacity(loading || failed ? 0 : 1)
 
             if loading {
-                ProgressView("Opening Progress…")
+                VStack(spacing: 16) {
+                    ProgressView("Opening Progress…")
+                    Button("Disconnect", action: disconnect)
+                }
             } else if failed {
                 VStack(spacing: 16) {
                     Image(systemName: "wifi.exclamationmark").font(.largeTitle)
@@ -27,6 +32,7 @@ struct WebAppView: View {
                         failed = false
                         attempt += 1
                     }.buttonStyle(.borderedProminent)
+                    Button("Disconnect", action: disconnect)
                 }
             }
         }
@@ -42,15 +48,19 @@ struct WebAppView: View {
 
 private struct WebPage: UIViewRepresentable {
     let url: URL
+    let showOptions: () -> Void
     let completion: (Bool) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(completion: completion) }
+    func makeCoordinator() -> Coordinator { Coordinator(showOptions: showOptions, completion: completion) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.options))
+        tap.numberOfTouchesRequired = 2
+        web.addGestureRecognizer(tap)
         web.allowsBackForwardNavigationGestures = true
         web.load(URLRequest(url: url, timeoutInterval: 18))
         return web
@@ -66,7 +76,12 @@ private struct WebPage: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         let completion: (Bool) -> Void
 
-        init(completion: @escaping (Bool) -> Void) {
+        let showOptions: () -> Void
+
+        @objc func options() { showOptions() }
+
+        init(showOptions: @escaping () -> Void, completion: @escaping (Bool) -> Void) {
+            self.showOptions = showOptions
             self.completion = completion
         }
 
@@ -74,14 +89,6 @@ private struct WebPage: UIViewRepresentable {
             web.callAsyncJavaScript("""
                   if (!document.querySelector('#board-view')) return true;
                   if (!document.querySelector('link[href="/app.css"]')?.sheet) return false;
-                  const style = document.createElement('style');
-                  style.textContent = `@media (max-width: 640px) {
-                    header .logo { display: none }
-                    header .week { order: 2; flex: 0 0 100%; justify-content: space-between }
-                    header .week button { min-height: 36px; white-space: nowrap }
-                    header .tabs button { min-height: 32px; padding-inline: 10px }
-                  }`;
-                  document.head.append(style);
                   const week = document.querySelector('#week-label');
                   if (!week) return true;
                   for (let i = 0; i < 60 && !week.textContent.trim(); i++) {

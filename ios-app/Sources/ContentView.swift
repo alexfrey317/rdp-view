@@ -2,11 +2,13 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @AppStorage("desktop_mode") private var desktop = true
+    @State private var deck = false
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var login = Login()
     @State private var saved = false
     @State private var remember = true
     @State private var notice = ""
+    @State private var options = false
     @State private var loaded = false
     @Environment(\.scenePhase) private var phase
 
@@ -89,18 +91,23 @@ struct ContentView: View {
                         Text("Connection failed. Check your VPN, workstation and sign-in.")
                             .font(.callout).foregroundStyle(.red)
                     }
-                    Picker("Connect to", selection: $desktop) {
+                    Picker("Connect to", selection: $deck) {
                         Text("Deck").tag(true)
                         Text("Progress").tag(false)
                     }.pickerStyle(.segmented)
-                    if desktop {
-                        Text("Shows your Windows desktop over RDP. Other open windows may be visible.")
+                    if deck {
+                        Text("Deck’s mobile site isn’t available on the local bridge. No desktop will open.")
                             .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        if !voiceOver {
+                            Text("Tap with two fingers for reload and disconnect.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Button(action: connect) {
+                            Text("Connect to Progress").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
                     }
-                    Button(action: connect) {
-                        Text(desktop ? "Connect to Deck" : "Connect to Progress").font(.headline).frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
                     if saved {
                         Button("Forget sign-in", role: .destructive) {
                             do {
@@ -135,34 +142,25 @@ struct ContentView: View {
             }
         }
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
-                       username: login.username, password: login.password, desktop: desktop)
+                       username: login.username, password: login.password, desktop: false)
         if !saved { login.password = "" }
     }
 
+    @ViewBuilder
     private var workspace: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                Label(bridge.desktop ? "Deck · Remote Desktop" : "Progress",
-                      systemImage: bridge.desktop ? "desktopcomputer" : "checkmark.circle")
-                    .font(.headline)
-                Spacer()
-                Menu {
-                    if !bridge.desktop {
-                        Button { bridge.reloadToken = UUID() } label: { Label("Reload", systemImage: "arrow.clockwise") }
-                    }
-                    Button(role: .destructive) { bridge.disconnect() } label: {
-                        Label("Disconnect", systemImage: "power")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
-                }.accessibilityLabel("Connection options")
-            }.padding(.horizontal, 10)
-            Divider()
-            if bridge.desktop {
-                DeckDesktop()
-            } else if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
-                WebAppView(url: url).id(bridge.reloadToken)
+        if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
+            VStack(spacing: 0) {
+                if voiceOver {
+                    Button("Connection options") { options = true }.frame(minHeight: 44)
+                }
+                WebAppView(url: url, showOptions: { options = true }, disconnect: bridge.disconnect)
+                    .id(bridge.reloadToken)
             }
+            .confirmationDialog("Connection", isPresented: $options) {
+                Button("Reload") { bridge.reloadToken = UUID() }
+                Button("Disconnect", role: .destructive) { bridge.disconnect() }
+            }
+            .onDisappear { options = false }
         }
     }
 }
