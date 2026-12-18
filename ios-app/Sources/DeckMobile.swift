@@ -14,7 +14,7 @@ private struct DeckDecoder {
     private var encoded = Data()
 
     mutating func decode(_ bytes: [UInt8], count: Int, scale: CGFloat) -> (UIImage, ScrollWindow?)? {
-        let status = bytes[0] & 127
+        let status = bytes[0] & 63
         var start = 1
         func word(_ i: Int) -> UInt32 {
             (UInt32(bytes[i]) << 8) | UInt32(bytes[i + 1])
@@ -59,6 +59,7 @@ struct DeckMobile: View {
     @Environment(\.scenePhase) private var phase
     @State private var image: UIImage?
     @State private var pinned: ScrollWindow?
+    @State private var canGoBack = false
     @State private var typing = false
     @State private var failed = false
     @State private var retry = 0
@@ -74,7 +75,7 @@ struct DeckMobile: View {
         GeometryReader { bounds in
             ZStack {
                 if let image, !failed {
-                    DeckSurface(image: image, pinned: pinned, typing: typing, showOptions: showOptions)
+                    DeckSurface(image: image, pinned: pinned, canGoBack: canGoBack, typing: typing, showOptions: showOptions)
                 } else {
                     VStack(spacing: 16) {
                         if failed {
@@ -106,7 +107,7 @@ struct DeckMobile: View {
                         waiting = false
                         deadline = .now
                         failed = buffer[0] == 2
-                        let status = buffer[0] & 127
+                        let status = buffer[0] & 63
                         typing = status == 1 || status == 5
                     }
                     if ContinuousClock.now >= deadline {
@@ -114,13 +115,14 @@ struct DeckMobile: View {
                         waiting = true
                         Self.send(["type": "frame", "width": Int(bounds.size.width),
                                    "height": Int(bounds.size.height), "scale": scale, "localList": true,
-                                   "chatWindow": true, "ack": decoder.sequence])
+                                   "chatWindow": true, "navigation": true, "ack": decoder.sequence])
                         deadline = .now + .seconds(12)
                     }
                     // Request the next paint before decoding this one off the UI thread.
                     if let (frame, window) = decoded {
                         let ready = await frame.byPreparingForDisplay()
                         guard !Task.isCancelled else { return }
+                        canGoBack = buffer[0] & 64 != 0
                         pinned = window
                         image = ready ?? frame
                     } else {
@@ -136,6 +138,7 @@ struct DeckMobile: View {
 private struct DeckSurface: UIViewRepresentable {
     let image: UIImage
     let pinned: ScrollWindow?
+    let canGoBack: Bool
     let typing: Bool
     let showOptions: () -> Void
 
@@ -151,6 +154,7 @@ private struct DeckSurface: UIViewRepresentable {
 
     func updateUIView(_ view: DeckInputView, context: Context) {
         view.display(image, pinned: pinned)
+        view.backSwipe.isEnabled = canGoBack
         if typing && !view.isFirstResponder { view.becomeFirstResponder() }
         if !typing && view.isFirstResponder { view.resignFirstResponder() }
     }
@@ -189,9 +193,30 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
         jump.addTarget(self, action: #selector(latest), for: .touchUpInside)
         jump.isHidden = true
         addSubview(jump)
+        backSwipe.edges = .left
+        addGestureRecognizer(backSwipe)
+        list.panGestureRecognizer.require(toFail: backSwipe)
+        remotePan.require(toFail: backSwipe)
         let pan = remotePan
         pan.maximumNumberOfTouches = 1
         addGestureRecognizer(pan)
+    }
+
+    lazy var backSwipe = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(swipeBack))
+
+    @objc private func swipeBack(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        let distance = max(0, gesture.translation(in: superview).x)
+        switch gesture.state {
+        case .began, .changed:
+            transform = CGAffineTransform(translationX: distance, y: 0)
+        default:
+            // Match Deck's own left-edge swipe threshold and cancellation behavior.
+            let commit = gesture.state == .ended && distance > min(100, bounds.width * 0.3)
+            if commit { DeckMobile.send(["type": "back"]) }
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.transform = .identity
+            }
+        }
     }
 
     private lazy var remotePan = UIPanGestureRecognizer(target: self, action: #selector(scroll))
