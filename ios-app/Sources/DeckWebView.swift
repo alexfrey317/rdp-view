@@ -13,6 +13,7 @@ struct DeckWebView: View {
         ZStack {
             if !failed {
                 DeckPage(showOptions: showOptions) { success in
+                    guard !failed else { return }
                     ready = success
                     failed = !success
                 }
@@ -91,7 +92,12 @@ private struct DeckPage: UIViewRepresentable {
 
         @objc func options() { showOptions() }
 
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { completion(false) }
+        private func fail() {
+            poll?.cancel()
+            completion(false)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail() }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                    replyHandler: @escaping (Any?, String?) -> Void) {
@@ -100,7 +106,7 @@ private struct DeckPage: UIViewRepresentable {
                 return
             }
             if request["error"] != nil {
-                completion(false)
+                fail()
                 replyHandler("", nil)
                 return
             }
