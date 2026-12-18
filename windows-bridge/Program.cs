@@ -90,41 +90,6 @@ internal static class Framing
     }
 }
 
-// One read can return several channel chunks when the phone sends frames back to back.
-// Each chunk has its own header: the length of the whole message, then first and last flags.
-internal sealed class ChunkReader
-{
-    private const int MaxChunk = 1600; // CHANNEL_CHUNK_LENGTH
-    private readonly MemoryStream _message = new();
-    private int _remaining;
-
-    public List<byte[]> Read(ReadOnlySpan<byte> data)
-    {
-        var messages = new List<byte[]>();
-        while (data.Length >= WtsApi.CHANNEL_PDU_HEADER_SIZE)
-        {
-            int length = (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(data), int.MaxValue);
-            var flags = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
-            data = data[WtsApi.CHANNEL_PDU_HEADER_SIZE..];
-            if ((flags & WtsApi.CHANNEL_FLAG_FIRST) != 0)
-            {
-                _message.SetLength(0);
-                _remaining = length;
-            }
-            int size = Math.Min(Math.Min(_remaining, MaxChunk), data.Length);
-            _message.Write(data[..size]);
-            _remaining -= size;
-            data = data[size..];
-            if ((flags & WtsApi.CHANNEL_FLAG_LAST) != 0)
-            {
-                messages.Add(_message.ToArray());
-                _message.SetLength(0);
-            }
-        }
-        return messages;
-    }
-}
-
 internal sealed class BridgeSession : IDisposable
 {
     private readonly IntPtr _channel;
@@ -139,7 +104,7 @@ internal sealed class BridgeSession : IDisposable
         _allowedPorts = allowedPorts;
     }
 
-    // Frame types, sizes, timings and error codes only. Never requests or page content.
+    // Session starts and failures only. Never requests or page content.
     private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "bridge.log");
 
     internal static void Trace(string line)
@@ -148,7 +113,7 @@ internal sealed class BridgeSession : IDisposable
         {
             lock (LogPath)
             {
-                if (new FileInfo(LogPath) is { Exists: true, Length: > 262144 }) File.Delete(LogPath);
+                if (new FileInfo(LogPath) is { Exists: true, Length: > 65536 }) File.Delete(LogPath);
                 File.AppendAllText(LogPath, $"{DateTime.Now:HH:mm:ss.fff} {line}\n");
             }
         }
@@ -184,6 +149,7 @@ internal sealed class BridgeSession : IDisposable
         try
         {
             var chunk = new byte[Size];
+            using var message = new MemoryStream();
             while (true)
             {
                 Marshal.StructureToPtr(
@@ -197,12 +163,17 @@ internal sealed class BridgeSession : IDisposable
                     Console.WriteLine($"[bridge] channel closed (win32 err={err})");
                     break;
                 }
+                if (read < WtsApi.CHANNEL_PDU_HEADER_SIZE) continue;
                 Marshal.Copy(buffer, chunk, 0, (int)read);
-                // Small reads are stream opens and closes, which carry no page content.
-                Trace($"read {read} " + Convert.ToHexString(chunk, 0, (int)Math.Min(read, read <= 64 ? 64 : 17)));
-                var messages = _chunks.Read(chunk.AsSpan(0, (int)read));
-                if (messages.Count > 1) Trace($"one read held {messages.Count} messages");
-                foreach (var message in messages) HandleMessage(message);
+                // Each read is one chunk of a message: a header with first and last flags, then data.
+                var flags = BinaryPrimitives.ReadUInt32LittleEndian(chunk.AsSpan(4, 4));
+                if ((flags & WtsApi.CHANNEL_FLAG_FIRST) != 0) message.SetLength(0);
+                message.Write(chunk, WtsApi.CHANNEL_PDU_HEADER_SIZE, (int)read - WtsApi.CHANNEL_PDU_HEADER_SIZE);
+                if ((flags & WtsApi.CHANNEL_FLAG_LAST) != 0)
+                {
+                    HandleMessage(message.ToArray());
+                    message.SetLength(0);
+                }
             }
         }
         finally
@@ -213,8 +184,6 @@ internal sealed class BridgeSession : IDisposable
         }
     }
 
-    private readonly ChunkReader _chunks = new();
-
     internal void HandleMessage(byte[] raw)
     {
         if (!Framing.TryDecode(raw, out var type, out var streamId, out var payload))
@@ -222,9 +191,6 @@ internal sealed class BridgeSession : IDisposable
             Trace($"undecodable message {raw.Length}");
             return;
         }
-        Trace($"in {type} {streamId} {payload.Length}");
-        if (raw.Length != Framing.HeaderSize + payload.Length)
-            Trace($"message has {raw.Length - Framing.HeaderSize - payload.Length} extra bytes");
 
         switch (type)
         {
@@ -263,7 +229,6 @@ internal sealed class BridgeSession : IDisposable
             stop.CancelAfter(TimeSpan.FromSeconds(3));
             await client.ConnectAsync(System.Net.IPAddress.Loopback, port, stop.Token);
             stop.CancelAfter(Timeout.Infinite);
-            Trace($"connected {id} -> {port}");
             var net = client.GetStream();
             var send = WriteRequestsAsync(requests.Reader, net, stop.Token);
             var receive = ReadResponsesAsync(id, net, stop.Token);
@@ -274,7 +239,6 @@ internal sealed class BridgeSession : IDisposable
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
         {
             // A closed or unreachable service ends just this stream.
-            Trace($"relay {id} ended {ex.GetType().Name}");
         }
         finally
         {
@@ -308,10 +272,8 @@ internal sealed class BridgeSession : IDisposable
         lock (_writeLock)
         {
             if (_cts.IsCancellationRequested) return;
-            long before = Environment.TickCount64;
-            bool ok = WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out var written);
-            int error = ok ? 0 : Marshal.GetLastWin32Error();
-            Trace($"out {type} {streamId} {payload.Length} wrote {written}/{frame.Length} in {Environment.TickCount64 - before} ms error {error}");
+            if (!WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out var written) || written != frame.Length)
+                Trace($"write {type} {written}/{frame.Length} error {Marshal.GetLastWin32Error()}");
         }
     }
 
@@ -396,39 +358,6 @@ internal static class Program
         if (type != FrameType.Open || id != 42 || !decoded.SequenceEqual(payload))
         {
             Console.Error.WriteLine("self-test failed: roundtrip mismatch");
-            return 1;
-        }
-        static byte[] Chunk(byte[] part, int total, uint flags)
-        {
-            var chunk = new byte[8 + part.Length];
-            BinaryPrimitives.WriteUInt32LittleEndian(chunk, (uint)total);
-            BinaryPrimitives.WriteUInt32LittleEndian(chunk.AsSpan(4), flags);
-            part.CopyTo(chunk, 8);
-            return chunk;
-        }
-        var data = Framing.Encode(FrameType.Data, 43, new byte[2000]);
-        byte[] together = [.. Chunk(encoded, encoded.Length, 3), .. Chunk(data[..1600], data.Length, 1)];
-        var chunks = new ChunkReader();
-        var first = chunks.Read(together);
-        // The end of a split message, two whole messages and a truncated header in one read.
-        byte[] tail = [.. Chunk(data[1600..], data.Length, 2), .. Chunk(encoded, encoded.Length, 3),
-            .. Chunk(encoded, encoded.Length, 3), 1, 2, 3];
-        var second = chunks.Read(tail);
-        if (first.Count != 1 || !first[0].SequenceEqual(encoded) || second.Count != 3 ||
-            !second[0].SequenceEqual(data) || !second[1].SequenceEqual(encoded) || !second[2].SequenceEqual(encoded) ||
-            chunks.Read([1, 2, 3]).Count != 0)
-        {
-            Console.Error.WriteLine("self-test failed: channel chunks");
-            return 1;
-        }
-        // A three-chunk message whose chunks are each followed by another header in the same read.
-        var large = Framing.Encode(FrameType.Data, 44, Enumerable.Range(0, 4000).Select(i => (byte)i).ToArray());
-        byte[] whole = [.. Chunk(large[..1600], large.Length, 1), .. Chunk(large[1600..3200], large.Length, 0),
-            .. Chunk(large[3200..], large.Length, 2), .. Chunk(encoded, encoded.Length, 3)];
-        var third = chunks.Read(whole);
-        if (third.Count != 2 || !third[0].SequenceEqual(large) || !third[1].SequenceEqual(encoded))
-        {
-            Console.Error.WriteLine("self-test failed: channel chunks");
             return 1;
         }
         using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
