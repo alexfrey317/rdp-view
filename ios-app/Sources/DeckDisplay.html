@@ -8,6 +8,7 @@
 #tasks .row { -webkit-touch-callout:none; user-select:none }
 #tasks .row:active, button:active { opacity:.55 }
 #text { field-sizing:content }
+#mlist { overflow-anchor:none }
 </style>
 <body>
 <script nonce="display">
@@ -22,7 +23,8 @@ const tags = new Set(('div section header footer p pre code span b strong em i s
 const svgTags = new Set('svg path circle rect line polyline polygon g'.split(' '));
 const pending = [];
 let session, view, pane, timer, busy = false, stopped = false;
-let nodes = new Map(), edits = new Set();
+let nodes = new Map();
+const edits = new Set();
 const find = id => root.querySelector('#' + id);
 
 function patch(parent, children, next) {
@@ -44,7 +46,7 @@ function patch(parent, children, next) {
             }
             for (const [name, value] of Object.entries(attrs)) {
                 if (name === 'value') {
-                    if (!edits.has(id) && el.value !== value) el.value = value;
+                    if (!edits.has(id) && !el.validity.customError && el.value !== value) el.value = value;
                 } else if (/^(id|class|style|role|type|selected|open|maxlength|disabled|readonly|placeholder|rows|aria-[\w-]+|viewBox|d|cx|cy|r|x|y|width|height|fill|stroke|stroke-width|points|data-(kind|k))$/.test(name)
                            && el.getAttribute(name) !== value) el.setAttribute(name, value);
             }
@@ -63,7 +65,17 @@ function patch(parent, children, next) {
 const atEnd = list => list.scrollHeight - list.clientHeight - list.scrollTop < 64;
 let listPosition = 0;
 function render(state) {
-    if (state.css != null) document.getElementById('theme').textContent = state.css;
+    if (state.css != null) {
+        // A fresh workstation document starts numbering elements at one again.
+        nodes.clear();
+        pending.length = 0;
+        edits.clear();
+        finish(false);
+        root.replaceChildren();
+        document.getElementById('theme').textContent = state.css;
+    }
+    const terminal = find('screenwrap');
+    const followTerminal = !terminal || atEnd(terminal) || pane !== state.pane;
     const old = find('mlist');
     const follow = !old || atEnd(old) || pane !== state.pane;
     const first = find('msgs')?.firstElementChild;
@@ -71,9 +83,12 @@ function render(state) {
     if (view === 'tasks' && state.view !== view) listPosition = find('view-tasks')?.scrollTop || 0;
     document.documentElement.style.cssText = state.theme;
     document.body.className = state.classes;
+    if (!swipe) document.body.style.cssText = state.bodyStyle;
     const next = new Map();
     patch(root, state.tree, next);
     nodes = next;
+    const screen = find('screenwrap');
+    if (screen && followTerminal) screen.scrollTop = screen.scrollHeight;
     const list = find('mlist');
     if (list) {
         if (follow) list.scrollTop = list.scrollHeight;
@@ -116,6 +131,17 @@ async function request() {
 
 function send(kind, el, extra = {}) {
     if (!session || stopped) return;
+    if (kind === 'edit' && new TextEncoder().encode(JSON.stringify(extra)).length > 30000) {
+        // The RDP input packet has a fixed 32 KiB ceiling. Never submit a partial edit.
+        el.setCustomValidity('Shorten this message before sending.');
+        el.reportValidity();
+        return;
+    }
+    if (kind === 'edit') el.setCustomValidity('');
+    if (kind === 'tap' && el?.closest('form')?.querySelector(':invalid')) {
+        el.closest('form').reportValidity();
+        return;
+    }
     const id = el?.displayID || 0;
     if (kind === 'edit') {
         edits.add(id);
@@ -135,6 +161,7 @@ root.addEventListener('submit', e => {
 });
 root.addEventListener('click', e => {
     if (e.target.matches('input,textarea,select,option')) return;
+    if (heldMenu) { e.preventDefault(); return; }
     e.preventDefault();
     if (e.target.closest('#jump')) {
         const list = find('mlist');
@@ -168,18 +195,23 @@ root.addEventListener('scroll', e => {
         send('history', e.target);
     }
 }, true);
-let swipe, hold;
+let swipe, hold, heldMenu;
 root.addEventListener('touchstart', e => {
     clearTimeout(hold);
     swipe = null;
+    heldMenu = false;
     if (e.touches.length !== 1 || !getSelection().isCollapsed) return;
     const p = e.touches[0];
     if (!find('sheet') && view !== 'tasks' && p.clientX < 28) swipe = {x:p.clientX, y:p.clientY, dx:0};
+    const held = e.target.closest('#panes button:not([aria-label]), #archive .row, #archive .folder');
+
     const row = e.target.closest('#tasks .row');
-    if (row) {
-        swipe = {x:p.clientX, y:p.clientY, dx:0, row};
-        hold = setTimeout(() => { swipe = null; send('menu', row); }, 500);
-    }
+    if (row) swipe = {x:p.clientX, y:p.clientY, dx:0, row};
+    if (row || held) hold = setTimeout(() => {
+        swipe = null;
+        heldMenu = true;
+        send('menu', row || held);
+    }, 500);
     const sheet = e.target.closest('.sheet');
     if (sheet && sheet.scrollTop === 0) swipe = {sheet, y:p.clientY, dy:0};
 }, {passive:true});

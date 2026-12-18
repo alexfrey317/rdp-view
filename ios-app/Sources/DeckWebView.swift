@@ -104,6 +104,10 @@ private struct DeckPage: UIViewRepresentable {
                 replyHandler("", nil)
                 return
             }
+            // A reload can leave one response in the shared RDP receive slot.
+            var uuid = UUID().uuid
+            let token = withUnsafeBytes(of: &uuid) { Array($0) }
+            request["token"] = token.map { String(format: "%02x", $0) }.joined()
             request["type"] = "surface"
             guard poll == nil, DeckMobile.send(request) else {
                 replyHandler(nil, "Couldn’t send the display request")
@@ -114,13 +118,13 @@ private struct DeckPage: UIViewRepresentable {
                 let limit = ContinuousClock.now + .seconds(12)
                 while !Task.isCancelled && ContinuousClock.now < limit {
                     let count = buffer.withUnsafeMutableBufferPointer { rdpview_deck_frame($0.baseAddress, $0.count) }
-                    if count > 0 {
+                    if count >= 17 && buffer[1..<17].elementsEqual(token) {
                         if buffer[0] == 6 {
-                            replyHandler(String(decoding: buffer[1..<count], as: UTF8.self), nil)
+                            replyHandler(String(decoding: buffer[17..<count], as: UTF8.self), nil)
                             completion(true)
                             return
                         }
-                        if buffer[0] == 2 { break }
+                        if buffer[0] == 7 { break }
                     }
                     try? await Task.sleep(nanoseconds: 12_000_000)
                 }

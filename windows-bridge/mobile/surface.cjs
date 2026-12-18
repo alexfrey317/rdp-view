@@ -2,7 +2,8 @@
 // data, never scripts, URLs, cookies or an HTTP connection to the workstation.
 module.exports = async function surface({action, fresh}) {
     if (typeof ui === 'undefined' || !document.getElementById('app')) throw Error('Deck unavailable');
-    if (fresh || !window.deckDisplay) {
+    fresh = fresh || !window.deckDisplay;
+    if (fresh) {
         const display = window.deckDisplay = {
             ids: new WeakMap(), nodes: new Map(), serial: 0, dirty: true
         };
@@ -13,8 +14,19 @@ module.exports = async function surface({action, fresh}) {
     const d = window.deckDisplay;
     const scope = () => JSON.stringify([ui.view, ui.task, ui.pane]);
     if (action && action.session === d.session && d.scope === scope()) {
-        const el = d.nodes.get(action.id);
+        let el = d.nodes.get(action.id);
+        // Deck rebuilds the pane strip on each refresh, even during a tap.
+        const chip = d.chips.get(action.id);
+        if (chip && !el?.isConnected) {
+            const index = ui.panes.findIndex(p => p.id === chip);
+            el = document.getElementById('panes')?.children[index];
+        }
+        const held = el?.closest('#panes button:not([aria-label]), #archive .row, #archive .folder');
         const sheet = document.querySelector('#sheet:not([hidden])');
+        const touch = (type, x) => el.dispatchEvent(new TouchEvent(type, {
+            bubbles:true, cancelable:true, touches:type === 'touchend' ? [] :
+                [new Touch({identifier:1, target:el, clientX:x, clientY:30})]
+        }));
         if (action.kind === 'back') {
             if (!sheet && (ui.view === 'task' || ui.view === 'deck')) goBack();
         } else if (el?.isConnected && (!sheet || sheet.contains(el)) &&
@@ -28,10 +40,6 @@ module.exports = async function surface({action, fresh}) {
                 el.selectedIndex = action.index;
                 el.dispatchEvent(new Event('change', {bubbles:true}));
             } else if (action.kind === 'swipe' && el.matches('#tasks .row')) {
-                const touch = (type, x) => el.dispatchEvent(new TouchEvent(type, {
-                    bubbles:true, cancelable:true, touches:type === 'touchend' ? [] :
-                        [new Touch({identifier:1, target:el, clientX:x, clientY:30})]
-                }));
                 touch('touchstart', 100);
                 touch('touchmove', 100 + Math.max(-95, Math.min(95, action.dx)));
                 touch('touchend');
@@ -40,11 +48,14 @@ module.exports = async function surface({action, fresh}) {
                 if (typeof pageBack === 'function') void pageBack();
             } else if (action.kind === 'latest' && el.id === 'mlist') {
                 el.scrollTop = el.scrollHeight;
-            } else if (action.kind === 'menu' && el.closest('#tasks .row')) {
+            } else if (action.kind === 'menu' && (held || el.closest('#tasks .row'))) {
                 el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
             } else if (action.kind === 'tap' && !el.closest('a,input[type=file]')) {
                 const row = el.closest('#tasks .block .row');
-                if (row) {
+                if (held) {
+                    touch('touchstart', 100);
+                    touch('touchend');
+                } else if (row) {
                     if (ui.hold) closeSwiped();
                     else openTask(row.parentElement.dataset.id);
                 } else if (el.closest('#deckscreen')) {
@@ -59,32 +70,44 @@ module.exports = async function surface({action, fresh}) {
     }
     if ((action || fresh) && ui.busy?.done)
         await Promise.race([ui.busy.done, new Promise(resolve => setTimeout(resolve, 350))]);
-    if (!d.dirty) return null;
+    // DOM mutations do not cover programmatic changes to live form values.
+    if (!d.dirty && d.fields.every(([el, value]) => el.value === value)) return null;
+    d.fields = [];
     d.dirty = false;
     if (d.scope !== scope()) {
         d.scope = scope();
         d.session = crypto.randomUUID();
     }
     const nodes = new Map();
+    d.chips = new Map();
     function describe(el) {
         if (el.nodeType === Node.TEXT_NODE) return el.data;
         if (el.nodeType !== Node.ELEMENT_NODE || el.hidden ||
-            el.matches('script,style,link,iframe,object,embed,template,input[type=password],input[type=file]')) return null;
+            el.matches('script,style,link,iframe,object,embed,template') ||
+            (el.localName === 'input' && !['search','text'].includes(el.type))) return null;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return null;
         let id = d.ids.get(el);
         if (!id) d.ids.set(el, id = ++d.serial);
         nodes.set(id, el);
+        if (el.parentElement?.id === 'panes') {
+            const index = Array.from(el.parentElement.children).indexOf(el);
+            if (ui.panes[index]) d.chips.set(id, ui.panes[index].id);
+        }
         const attrs = {};
         for (const {name, value} of el.attributes) {
             if (/^(id|class|style|role|type|open|maxlength|disabled|readonly|placeholder|rows|aria-[\w-]+|viewBox|d|cx|cy|r|x|y|width|height|fill|stroke|stroke-width|points|data-(kind|k))$/.test(name))
                 attrs[name] = value;
         }
         if (el.matches('option') && el.selected) attrs.selected = '';
+        if (el.matches('input,textarea,select')) d.fields.push([el, el.value]);
         if (el.matches('input,textarea')) attrs.value = el.value;
         return [el.localName, id, attrs, Array.from(el.childNodes, describe).filter(v => v !== null)];
     }
     const state = {
         session:d.session, view:ui.view, pane:ui.pane, theme:document.documentElement.style.cssText,
-        classes:document.body.className, tree:Array.from(document.body.children, describe).filter(Boolean)
+        classes:document.body.className, bodyStyle:document.body.style.cssText,
+        tree:Array.from(document.querySelectorAll('body > #app,body > #sheet,body > #toast.on'), describe).filter(Boolean)
     };
     d.nodes = nodes;
     if (fresh) state.css = Array.from(document.styleSheets, sheet =>

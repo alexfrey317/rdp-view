@@ -101,6 +101,8 @@ struct DeckMobile: View {
                 var decoder = DeckDecoder()
                 while !Task.isCancelled {
                     let count = buffer.withUnsafeMutableBufferPointer { rdpview_deck_frame($0.baseAddress, $0.count) }
+                    // Ignore a late WebKit response after switching to image view.
+                    if count > 0 && (buffer[0] == 6 || buffer[0] == 7) { continue }
                     let decoded = count > 1 ? decoder.decode(buffer, count: count, scale: scale) : nil
                     if count > 1 && decoded == nil { decoder = DeckDecoder() }
                     if count > 0 {

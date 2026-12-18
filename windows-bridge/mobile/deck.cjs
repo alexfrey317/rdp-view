@@ -296,6 +296,8 @@ async function run() {
                 }
                 switch (event.type) {
                     case 'surface': {
+                        const token = Buffer.from(event.token, 'hex');
+                        if (token.length !== 16) throw Error('Invalid request');
                         const width = Math.round(clamp(event.width, 240, 1400));
                         const height = Math.round(clamp(event.height, 120, 1600));
                         if (!surfaceMode) {
@@ -319,10 +321,10 @@ async function run() {
                                 const compressed = require('node:zlib').gzipSync(data, {level: 2});
                                 data = Buffer.from('!' + compressed.toString('base64'));
                             }
-                            if (data.length >= 2097152) throw Error('Layout too large');
-                            await reply(6, data);
+                            if (data.length + token.length >= 2097152) throw Error('Layout too large');
+                            await reply(6, Buffer.concat([token, data]));
                             lastSurface = body;
-                        } else await reply(6);
+                        } else await reply(6, token);
                         break;
                     }
                     case 'frame': {
@@ -440,7 +442,9 @@ async function run() {
             } catch {
                 if (['shift', 'tap', 'back'].includes(event.type)) writing = Promise.resolve();
                 loaded = false;
-                if (event.type === 'surface' || event.type === 'frame' || waiting) {
+                if (event.type === 'surface' && /^[a-f0-9]{32}$/i.test(event.token)) {
+                    await reply(7, Buffer.from(event.token, 'hex'));
+                } else if (event.type === 'frame' || waiting) {
                     waiting = false;
                     clearTimeout(timer);
                     await reply(2);
