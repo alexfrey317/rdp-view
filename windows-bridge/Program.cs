@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
@@ -76,7 +77,7 @@ internal sealed class BridgeSession : IDisposable
 {
     private readonly IntPtr _channel;
     private readonly HashSet<int> _allowedPorts;
-    private readonly ConcurrentDictionary<uint, TcpClient> _streams = new();
+    private readonly ConcurrentDictionary<uint, Channel<byte[]>> _streams = new();
     private readonly object _writeLock = new();
     private readonly CancellationTokenSource _cts = new();
 
@@ -118,7 +119,7 @@ internal sealed class BridgeSession : IDisposable
         }
     }
 
-    private void HandleMessage(byte[] raw)
+    internal void HandleMessage(byte[] raw)
     {
         if (!Framing.TryDecode(raw, out var type, out var streamId, out var payload))
         {
@@ -135,69 +136,76 @@ internal sealed class BridgeSession : IDisposable
                     SendFrame(FrameType.Close, streamId, ReadOnlySpan<byte>.Empty);
                     return;
                 }
-                _ = Task.Run(() => OpenStreamAsync(streamId, port));
+                // Accept the first request even if the loopback connect is still pending.
+                var requests = Channel.CreateBounded<byte[]>(128);
+                if (_streams.TryAdd(streamId, requests))
+                    _ = RelayAsync(streamId, port, requests, _cts.Token);
                 break;
 
             case FrameType.Data:
-                if (_streams.TryGetValue(streamId, out var client) && client.Connected)
-                {
-                    try
-                    {
-                        client.GetStream().Write(payload);
-                    }
-                    catch
-                    {
-                        CloseStream(streamId);
-                    }
-                }
+                if (_streams.TryGetValue(streamId, out var queue) && !queue.Writer.TryWrite(payload.ToArray()))
+                    queue.Writer.TryComplete();
                 break;
 
             case FrameType.Close:
-                CloseStream(streamId);
+                if (_streams.TryGetValue(streamId, out var stream))
+                    stream.Writer.TryComplete();
                 break;
         }
     }
 
-    private async Task OpenStreamAsync(uint streamId, int port)
+    private async Task RelayAsync(uint id, int port, Channel<byte[]> requests, CancellationToken token)
     {
-        var client = new TcpClient { NoDelay = true };
+        using var client = new TcpClient { NoDelay = true };
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         try
         {
-            await client.ConnectAsync("127.0.0.1", port, _cts.Token);
-            _streams[streamId] = client;
+            stop.CancelAfter(TimeSpan.FromSeconds(3));
+            await client.ConnectAsync(System.Net.IPAddress.Loopback, port, stop.Token);
+            stop.CancelAfter(Timeout.Infinite);
             var net = client.GetStream();
-            var buf = new byte[16384];
-            while (!_cts.IsCancellationRequested)
-            {
-                var n = await net.ReadAsync(buf, _cts.Token);
-                if (n <= 0) break;
-                SendFrame(FrameType.Data, streamId, buf.AsSpan(0, n));
-            }
+            var send = WriteRequestsAsync(requests.Reader, net, stop.Token);
+            var receive = ReadResponsesAsync(id, net, stop.Token);
+            await Task.WhenAny(send, receive);
+            stop.Cancel();
+            await Task.WhenAll(send, receive);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
         {
-            // Peer closed or localhost service unreachable.
+            // A closed or unreachable service ends just this stream.
         }
         finally
         {
-            CloseStream(streamId);
+            requests.Writer.TryComplete();
+            _streams.TryRemove(id, out _);
+            SendFrame(FrameType.Close, id, []);
         }
     }
 
-    private void CloseStream(uint streamId)
+    private static async Task WriteRequestsAsync(ChannelReader<byte[]> reader, NetworkStream net, CancellationToken token)
     {
-        if (_streams.TryRemove(streamId, out var client))
+        await foreach (var chunk in reader.ReadAllAsync(token))
+            await net.WriteAsync(chunk, token);
+    }
+
+    private async Task ReadResponsesAsync(uint id, NetworkStream net, CancellationToken token)
+    {
+        var buffer = new byte[16384];
+        while (true)
         {
-            try { client.Close(); } catch { }
-            SendFrame(FrameType.Close, streamId, ReadOnlySpan<byte>.Empty);
+            int count = await net.ReadAsync(buffer, token);
+            if (count == 0) return;
+            SendFrame(FrameType.Data, id, buffer.AsSpan(0, count));
         }
     }
 
     private void SendFrame(FrameType type, uint streamId, ReadOnlySpan<byte> payload)
     {
+        if (_channel == IntPtr.Zero) return; // Loopback self-test has no Windows channel.
         var frame = Framing.Encode(type, streamId, payload);
         lock (_writeLock)
         {
+            if (_cts.IsCancellationRequested) return;
             WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out _);
         }
     }
@@ -205,12 +213,10 @@ internal sealed class BridgeSession : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
-        foreach (var kv in _streams)
+        lock (_writeLock)
         {
-            try { kv.Value.Close(); } catch { }
+            if (_channel != IntPtr.Zero) WtsApi.WTSVirtualChannelClose(_channel);
         }
-        _streams.Clear();
-        WtsApi.WTSVirtualChannelClose(_channel);
         _cts.Dispose();
     }
 }
@@ -287,6 +293,18 @@ internal static class Program
             Console.Error.WriteLine("self-test failed: roundtrip mismatch");
             return 1;
         }
+        using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var session = new BridgeSession(IntPtr.Zero, new HashSet<int> { port });
+        session.HandleMessage(Framing.Encode(FrameType.Open, 1, Encoding.ASCII.GetBytes(port.ToString())));
+        session.HandleMessage(Framing.Encode(FrameType.Data, 1, "GET /app.css"u8));
+        using var peer = listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        peer.ReceiveTimeout = 2000;
+        var request = new byte[12];
+        peer.GetStream().ReadExactly(request);
+        if (!request.AsSpan().SequenceEqual("GET /app.css"u8)) return 1;
+        session.HandleMessage(Framing.Encode(FrameType.Close, 1, []));
         Console.WriteLine("windows-bridge self-test passed");
         return 0;
     }
