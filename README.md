@@ -12,8 +12,6 @@ Publish both .NET projects into the same folder.
 
 Run `RdpViewLauncher.exe` in the signed-in user’s interactive session at logon and remote reconnect. It checks the active RDP session and client name before starting the bridge. The bridge may reach only the two app ports. Windows authenticates the user. The launcher exits for ordinary desktop clients.
 
-When an ordinary RDP client connects with exactly three monitors, the launcher also puts the open windows where they belong, full screen: Deck's terminal on the left, Chrome on the main monitor, and Outlook, Teams, OneNote, Tracker and Progress on the right with Progress on top and focused. Chrome app windows are told apart by title (`Progress`, `Tracker` or `Workspace`). It waits for the client's monitors to settle, goes over the windows twice, and writes counts only to `layout.log`. `RdpViewLauncher.exe --arrange` runs it on demand, for example from a shortcut.
-
 Run both executables with `--self-test`.
 
 ## iPhone
