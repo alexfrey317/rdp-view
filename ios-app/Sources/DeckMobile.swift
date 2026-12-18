@@ -142,22 +142,38 @@ private struct DeckSurface: UIViewRepresentable {
     let typing: Bool
     let showOptions: () -> Void
 
-    func makeUIView(context: Context) -> DeckInputView {
-        let view = DeckInputView(frame: .zero)
-        view.showOptions = showOptions
-        return view
+    func makeUIView(context: Context) -> DeckContainer {
+        let container = DeckContainer(frame: .zero)
+        container.surface.showOptions = showOptions
+        return container
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: DeckInputView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: DeckContainer, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions()
     }
 
-    func updateUIView(_ view: DeckInputView, context: Context) {
+    func updateUIView(_ container: DeckContainer, context: Context) {
+        let view = container.surface
         view.display(image, pinned: pinned)
         view.backSwipe.isEnabled = canGoBack
         if typing && !view.isFirstResponder { view.becomeFirstResponder() }
         if !typing && view.isFirstResponder { view.resignFirstResponder() }
     }
+}
+
+// SwiftUI controls the outer view's geometry throughout an interactive swipe.
+private final class DeckContainer: UIView {
+    let surface = DeckInputView(frame: .zero)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        surface.frame = bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(surface)
+    }
+
+    required init?(coder: NSCoder) { nil }
 }
 
 private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate {
