@@ -28,7 +28,7 @@ final class RdpBridge: ObservableObject {
             username.withCString { u in
                 password.withCString { p in
                     domain.withCString { d in
-                        rdpview_start(h, port, u, p, d, deck ? 3191 : 3190, 0)
+                        rdpview_start(h, port, u, p, d, deck ? 3191 : 3190)
                     }
                 }
             }

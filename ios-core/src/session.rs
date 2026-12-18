@@ -15,14 +15,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use crate::desktop::Desktop;
 use crate::dvc::{DvcEvent, RawDvcBytes, RdpViewDvc};
 use crate::framing::{Frame, FrameType};
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
 #[derive(Clone)]
 pub struct ConnectParams {
-    pub desktop: bool,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -34,21 +31,17 @@ pub struct ConnectParams {
 pub const DECK: u16 = 3191;
 
 pub struct SessionHandle {
-    pub desktop: Option<Desktop>,
     local_port: AtomicU16,
     status: Mutex<String>,
     stopped: tokio::sync::Notify,
-    target_port: AtomicU16,
 }
 
 impl SessionHandle {
-    pub fn new(initial_target_port: u16, desktop: Option<Desktop>) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            desktop,
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
             stopped: tokio::sync::Notify::new(),
-            target_port: AtomicU16::new(initial_target_port),
         })
     }
 
@@ -64,10 +57,6 @@ impl SessionHandle {
 
     pub fn local_port(&self) -> u16 {
         self.local_port.load(Ordering::SeqCst)
-    }
-
-    pub fn set_target_port(&self, port: u16) {
-        self.target_port.store(port, Ordering::SeqCst);
     }
 
     pub fn stop(&self) {
@@ -94,7 +83,7 @@ fn build_config(params: &ConnectParams) -> Config {
     Config {
         desktop_size: DesktopSize {
             width: 800,
-            height: if params.desktop { 1100 } else { 600 },
+            height: 600,
         },
         monitor_layout: None,
         desktop_scale_factor: 100,
@@ -112,9 +101,7 @@ fn build_config(params: &ConnectParams) -> Config {
         },
         domain: params.domain.clone(),
         client_build: 0,
-        client_name: if params.desktop {
-            "rdpview-deck"
-        } else if params.remote_target_port == DECK {
+        client_name: if params.remote_target_port == DECK {
             "rdpview-mobile"
         } else {
             "rdpview-ios"
@@ -152,15 +139,11 @@ fn build_config(params: &ConnectParams) -> Config {
     }
 }
 
-pub async fn run_session(
-    params: ConnectParams,
-    handle: Arc<SessionHandle>,
-    events: mpsc::Receiver<Vec<FastPathInputEvent>>,
-) {
+pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
     let result = tokio::select! {
         biased;
         _ = handle.stopped.notified() => Ok(()),
-        outcome = run_session_inner(params, handle.clone(), events) => outcome,
+        outcome = run_session_inner(params, handle.clone()) => outcome,
     };
     if let Err(e) = result {
         handle.set_status(format!("error: {e}"));
@@ -169,14 +152,8 @@ pub async fn run_session(
     }
 }
 
-async fn run_session_inner(
-    params: ConnectParams,
-    handle: Arc<SessionHandle>,
-    mut events: mpsc::Receiver<Vec<FastPathInputEvent>>,
-) -> Result<(), String> {
-    let listener = if params.desktop {
-        None
-    } else {
+async fn run_session_inner(params: ConnectParams, handle: Arc<SessionHandle>) -> Result<(), String> {
+    let listener = {
         // Deck only answers requests whose Host is its own port, so mirror that port here.
         let local = if params.remote_target_port == DECK { DECK } else { 0 };
         let mut tries = 0;
@@ -196,7 +173,7 @@ async fn run_session_inner(
             .map_err(|e| format!("local_addr: {e}"))?
             .port();
         handle.local_port.store(port, Ordering::SeqCst);
-        Some(listener)
+        listener
     };
 
     handle.set_status("connecting tcp");
@@ -209,10 +186,8 @@ async fn run_session_inner(
     let (dvc_event_tx, mut dvc_event_rx) = mpsc::unbounded_channel::<DvcEvent>();
     let drdynvc = DrdynvcClient::new().with_dynamic_channel(RdpViewDvc::new(dvc_event_tx));
 
-    let mut connector = ClientConnector::new(build_config(&params), client_addr);
-    if !params.desktop {
-        connector = connector.with_static_channel(drdynvc);
-    }
+    let mut connector =
+        ClientConnector::new(build_config(&params), client_addr).with_static_channel(drdynvc);
 
     let mut framed = TokioFramed::new(tcp);
     handle.set_status("rdp handshake");
@@ -268,46 +243,6 @@ async fn run_session_inner(
         conn_result.desktop_size.height,
     );
 
-    if let Some(desktop) = &handle.desktop {
-        handle.set_status("ready");
-        let mut dirty = false;
-        loop {
-            let outputs = tokio::select! {
-                _ = desktop.request.notified(), if dirty => {
-                    desktop.snapshot(&image);
-                    dirty = false;
-                    continue;
-                }
-                Some(keys) = events.recv() => active_stage.process_fastpath_input(&mut image, &keys),
-                pdu = tls_framed.read_pdu() => {
-                    let (action, payload) = pdu.map_err(|e| format!("read_pdu: {e}"))?;
-                    active_stage.process(&mut image, action, &payload, None)
-                }
-            }.map_err(|e| format!("desktop: {e}"))?;
-            for output in outputs {
-                match output {
-                    ActiveStageOutput::ResponseFrame(frame) => {
-                        tls_framed
-                            .write_all(&frame)
-                            .await
-                            .map_err(|e| format!("desktop write: {e}"))?
-                    }
-                    ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
-                    ActiveStageOutput::DeactivateAll => {
-                        image = crate::desktop::reactivate(
-                            &mut tls_framed,
-                            &conn_result.activation_factory,
-                            &mut active_stage,
-                        )
-                        .await?;
-                        dirty = true;
-                    }
-                    ActiveStageOutput::Terminate(_) => return Ok(()),
-                    _ => {}
-                }
-            }
-        }
-    }
     handle.set_status("waiting for windows bridge");
 
     let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
@@ -318,7 +253,7 @@ async fn run_session_inner(
 
     loop {
         tokio::select! {
-            accepted = async { listener.as_ref().unwrap().accept().await }, if dvc_channel_id.is_some() => {
+            accepted = listener.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
                     let _ = sock.set_nodelay(true);
                     let sid = next_stream_id.fetch_add(1, Ordering::SeqCst);
@@ -326,7 +261,7 @@ async fn run_session_inner(
                     if let Ok(mut map) = streams.lock() {
                         map.insert(sid, to_sock_tx);
                     }
-                    let target_port = handle.target_port.load(Ordering::SeqCst);
+                    let target_port = params.remote_target_port;
                     let _ = out_frame_tx.send(Frame {
                         kind: FrameType::Open,
                         stream_id: sid,

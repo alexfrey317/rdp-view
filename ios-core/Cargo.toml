@@ -19,4 +19,3 @@ ironrdp-tls = { version = "0.3.1", default-features = false, features = ["rustls
 ironrdp-tokio = "0.13.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tracing = "0.1"

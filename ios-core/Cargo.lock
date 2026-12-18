@@ -1922,7 +1922,6 @@ dependencies = [
  "ironrdp-tokio",
  "tokio",
  "tokio-rustls",
- "tracing",
 ]
 
 [[package]]
