@@ -325,12 +325,13 @@ async fn run_session_inner(
     let next_stream_id = Arc::new(AtomicU32::new(1));
     let mut dvc_channel_id: Option<u32> = None;
     let bridge_timeout = std::time::Duration::from_secs(25);
-    let mut deadline = tokio::time::Instant::now() + bridge_timeout;
-    let mut awaiting_deck = deck;
+    // Initial Windows logon may take longer. Bound only recovery after a channel closes.
+    let mut deadline = tokio::time::Instant::now();
+    let mut recovering_deck = false;
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline), if awaiting_deck => {
+            _ = tokio::time::sleep_until(deadline), if recovering_deck => {
                 return Err("Deck bridge timeout".into());
             }
             Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() && out_frame_rx.is_empty() => {
@@ -396,9 +397,8 @@ async fn run_session_inner(
                     }
                     DvcEvent::Closed if deck => {
                         // A reconnect gets a new renderer. Discard any gestures meant for the old one.
-                        dvc_channel_id = None;
-                        if !awaiting_deck {
-                            awaiting_deck = true;
+                        if dvc_channel_id.take().is_some() && !recovering_deck {
+                            recovering_deck = true;
                             deadline = tokio::time::Instant::now() + bridge_timeout;
                         }
                         handle.reset_deck(&mut deck_events);
@@ -416,7 +416,7 @@ async fn run_session_inner(
                             return Err("Deck renderer unavailable".into());
                         }
                         if frame.kind == FrameType::Data && frame.stream_id == 0 && frame.payload.len() <= 2097152 {
-                            awaiting_deck = false;
+                            recovering_deck = false;
                             *handle.deck_frame.lock().unwrap() = Some(frame.payload);
                         }
                     }

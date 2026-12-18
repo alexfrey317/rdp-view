@@ -89,12 +89,28 @@ internal sealed class BridgeSession : IDisposable
     }
 
     private Channel<byte[]>? _mobile;
+    private bool _firstImage = true;
+
+    // Only record lifecycle events and error codes. Never log input or page content.
+    private void TraceMobile(string stage)
+    {
+        if (_mobile == null || _channel == IntPtr.Zero) return;
+        try
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "mobile-status.log");
+            if (new FileInfo(path) is { Exists: true, Length: > 65536 }) File.Delete(path);
+            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {stage}\n");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 
     private TaskCompletionSource<byte[]>? _testFrame;
 
     private void StartMobile()
     {
         _mobile = Channel.CreateBounded<byte[]>(128);
+        TraceMobile("channel opened");
         _ = RenderDeckAsync(_mobile.Reader, _cts.Token);
     }
 
@@ -119,6 +135,7 @@ internal sealed class BridgeSession : IDisposable
             {
                 var err = Marshal.GetLastWin32Error();
                 if (err == 995 || err == 1460) continue; // ERROR_OPERATION_ABORTED / ERROR_TIMEOUT
+                TraceMobile($"channel read error {err}");
                 Console.WriteLine($"[bridge] channel closed (win32 err={err})");
                 break;
             }
@@ -202,6 +219,7 @@ internal sealed class BridgeSession : IDisposable
         try
         {
             process.Start();
+            TraceMobile("renderer started");
             using var registration = token.Register(() =>
             {
                 try { process.Kill(entireProcessTree: true); }
@@ -214,6 +232,7 @@ internal sealed class BridgeSession : IDisposable
             {
                 using var json = System.Text.Json.JsonDocument.Parse(command);
                 var frame = json.RootElement.GetProperty("type").GetString() == "frame";
+                if (frame && _firstImage) TraceMobile("first frame requested");
                 await writer.WriteAsync(command, token);
                 await writer.WriteAsync(new byte[] { 10 }, token);
                 await writer.FlushAsync(token);
@@ -228,7 +247,11 @@ internal sealed class BridgeSession : IDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (!token.IsCancellationRequested) SendFrame(FrameType.Close, 0, []);
+            if (!token.IsCancellationRequested)
+            {
+                TraceMobile($"renderer error {ex.GetType().Name} {ex.HResult}");
+                SendFrame(FrameType.Close, 0, []);
+            }
         }
         finally
         {
@@ -294,12 +317,18 @@ internal sealed class BridgeSession : IDisposable
         lock (_writeLock)
         {
             if (_cts.IsCancellationRequested) return;
-            WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out _);
+            bool ok = WtsApi.WTSVirtualChannelWrite(_channel, frame, (uint)frame.Length, out var written);
+            if (_mobile != null && (!ok || written != frame.Length || _firstImage))
+            {
+                TraceMobile($"write {type} {written}/{frame.Length} error {(ok ? 0 : Marshal.GetLastWin32Error())}");
+                _firstImage = false;
+            }
         }
     }
 
     public void Dispose()
     {
+        TraceMobile("channel disposed");
         _cts.Cancel();
         lock (_writeLock)
         {

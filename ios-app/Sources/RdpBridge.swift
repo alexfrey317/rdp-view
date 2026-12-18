@@ -12,7 +12,7 @@ final class RdpBridge: ObservableObject {
     var connectionError: String {
         if deck {
             switch status {
-            case "error: Deck bridge timeout": return "Windows signed in, but the Deck bridge didn’t open."
+            case "error: Deck bridge timeout": return "Deck couldn’t reconnect to the Windows bridge."
             case "error: Deck renderer unavailable": return "The Deck renderer stopped on Windows."
             case let s where s.hasPrefix("error: active_stage"):
                 return "Deck disconnected while reading the RDP display."
