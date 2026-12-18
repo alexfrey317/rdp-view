@@ -1,129 +1,161 @@
 import SwiftUI
-import WebKit
-
-struct WebAppView: UIViewRepresentable {
-    let url: URL
-    let reloadToken: UUID
-
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        let web = WKWebView(frame: .zero, configuration: config)
-        web.allowsBackForwardNavigationGestures = true
-        web.load(URLRequest(url: url))
-        return web
-    }
-
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        if webView.url?.port != url.port || context.coordinator.lastToken != reloadToken {
-            context.coordinator.lastToken = reloadToken
-            webView.load(URLRequest(url: url))
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    final class Coordinator {
-        var lastToken: UUID?
-    }
-}
 
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @AppStorage("rdp_host") private var host = ""
-    @AppStorage("rdp_domain") private var domain = ""
-    @AppStorage("rdp_username") private var username = ""
-    @AppStorage("rdp_default_app") private var defaultAppRaw = TargetApp.progress.rawValue
-    @State private var password = KeychainStore.load()
+    @AppStorage("rdp_default_app") private var target = TargetApp.progress
+    @State private var login = Login()
+    @State private var saved = false
+    @State private var remember = true
+    @State private var notice = ""
+    @State private var loaded = false
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        if bridge.isReady, let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Picker("App", selection: Binding(
-                        get: { bridge.selectedApp },
-                        set: { bridge.switchApp($0) }
-                    )) {
-                        ForEach(TargetApp.allCases) { app in
-                            Text(app.rawValue).tag(app)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+        Group {
+            if bridge.isReady, let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
+                workspace(url)
+            } else {
+                signIn
+            }
+        }
+        .tint(.indigo)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            do {
+                if let stored = try LoginStore.load() {
+                    login = stored
+                    saved = true
+                }
+            } catch {
+                notice = "Couldn’t read Keychain. Sign in again."
+            }
+        }
+        .overlay {
+            if phase != .active { Color(uiColor: .systemBackground).ignoresSafeArea() }
+        }
+    }
 
+    private var busy: Bool {
+        !["idle", "disconnected"].contains(bridge.status) && !bridge.status.hasPrefix("error")
+    }
+
+    private var signIn: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                VStack(spacing: 12) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white)
+                        .frame(width: 72, height: 72)
+                        .background(.indigo.gradient, in: RoundedRectangle(cornerRadius: 21))
+                    Text("RDPView").font(.largeTitle.bold())
+                }.padding(.top, 36)
+
+                if saved {
+                    Label("Saved sign-in", systemImage: "lock.fill").foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        TextField("Workstation", text: $login.host)
+                        Divider()
+                        TextField("Domain (optional)", text: $login.domain)
+                        Divider()
+                        SecureField("Username", text: $login.username).textContentType(.username)
+                        Divider()
+                        SecureField("Password", text: $login.password).textContentType(.password)
+                        Divider()
+                        Toggle("Remember on this iPhone", isOn: $remember)
+                    }
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(18)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 18))
+                    .disabled(busy)
+                }
+                Picker("Open", selection: $target) {
+                    ForEach(TargetApp.allCases) { app in Text(app.rawValue).tag(app) }
+                }.pickerStyle(.segmented).disabled(busy)
+
+                if !notice.isEmpty { Text(notice).font(.callout).foregroundStyle(.secondary) }
+                if busy {
+                    HStack { ProgressView(); Text(bridge.status.capitalized) }
+                    Button("Cancel") { bridge.disconnect() }
+                } else {
+                    if bridge.status.hasPrefix("error") {
+                        Text("Connection failed. Check your VPN, workstation and sign-in.")
+                            .font(.callout).foregroundStyle(.red)
+                    }
+                    Button(action: connect) {
+                        Text("Connect to \(target.rawValue)").font(.headline).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
+                    if saved {
+                        Button("Forget sign-in", role: .destructive) {
+                            do {
+                                try LoginStore.forget()
+                                login = Login()
+                                saved = false
+                                notice = ""
+                            } catch { notice = "Couldn’t remove the saved sign-in." }
+                        }.font(.callout)
+                    }
+                }
+            }
+            .frame(maxWidth: 440).padding(24).frame(maxWidth: .infinity)
+        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func connect() {
+        login.host = login.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        login.domain = login.domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        login.username = login.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard login.valid else { return }
+        notice = ""
+        if remember && !saved {
+            do {
+                try LoginStore.save(login)
+                saved = true
+            } catch {
+                notice = "Keychain couldn’t save this login. Turn off Remember to connect once."
+                return
+            }
+        }
+        bridge.connect(host: login.host, port: 3389, domain: login.domain,
+                       username: login.username, password: login.password, app: target)
+        if !saved { login.password = "" }
+    }
+
+    private func workspace(_ url: URL) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                ForEach(TargetApp.allCases) { app in
                     Button {
-                        bridge.reloadToken = UUID()
+                        if app != bridge.selectedApp { bridge.switchApp(app) }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Label(app.rawValue, systemImage: app == .progress ? "checkmark.circle" : "rectangle.stack")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .overlay(alignment: .bottom) {
+                                if app == bridge.selectedApp { Capsule().fill(.indigo).frame(height: 3) }
+                            }
                     }
-
-                    Button(role: .destructive) {
-                        bridge.disconnect()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
+                    .foregroundStyle(app == bridge.selectedApp ? Color.primary : Color.secondary)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial)
-
-                WebAppView(url: url, reloadToken: bridge.reloadToken)
-                    .ignoresSafeArea(edges: .bottom)
-            }
-        } else {
-            NavigationStack {
-                Form {
-                    Section("Workstation (RDP over TCP 3389)") {
-                        TextField("Host or IP", text: $host)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("Domain (optional)", text: $domain)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("Username", text: $username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        SecureField("Password", text: $password)
+                Menu {
+                    Button { bridge.reloadToken = UUID() } label: { Label("Reload", systemImage: "arrow.clockwise") }
+                    Button(role: .destructive) { bridge.disconnect() } label: {
+                        Label("Disconnect", systemImage: "power")
                     }
-
-                    Section("Open App") {
-                        Picker("Target", selection: $defaultAppRaw) {
-                            ForEach(TargetApp.allCases) { app in
-                                Text("\(app.rawValue) (:\(app.defaultPort))").tag(app.rawValue)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
-                    Section {
-                        Button("Connect") {
-                            KeychainStore.save(password)
-                            let target = TargetApp(rawValue: defaultAppRaw) ?? .progress
-                            bridge.connect(
-                                host: host.trimmingCharacters(in: .whitespacesAndNewlines),
-                                port: 3389,
-                                domain: domain.trimmingCharacters(in: .whitespacesAndNewlines),
-                                username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-                                password: password,
-                                app: target
-                            )
-                        }
-                        .disabled(host.isEmpty || username.isEmpty || password.isEmpty)
-
-                        if bridge.status != "idle" {
-                            HStack {
-                                Text("Status")
-                                Spacer()
-                                Text(bridge.status)
-                                    .foregroundStyle(bridge.status.hasPrefix("error") ? .red : .secondary)
-                            }
-                            Button("Cancel", role: .destructive) {
-                                bridge.disconnect()
-                            }
-                        }
-                    }
-                }
-                .navigationTitle("RDPView")
-            }
+                } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                }.accessibilityLabel("Connection options")
+            }.padding(.horizontal, 10)
+            Divider()
+            WebAppView(url: url, app: bridge.selectedApp)
+                .id(bridge.reloadToken)
         }
     }
 }

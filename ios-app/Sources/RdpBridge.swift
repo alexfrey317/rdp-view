@@ -72,40 +72,10 @@ final class RdpBridge: ObservableObject {
     private func poll() {
         if let raw = rdpview_status() {
             defer { rdpview_free_string(raw) }
-            status = String(cString: raw)
+            let next = String(cString: raw)
+            if status != next { status = next }
         }
-        localPort = rdpview_local_port()
-    }
-}
-
-enum KeychainStore {
-    private static let service = "com.alexfrey317.rdpview"
-    private static let account = "rdp-password"
-
-    static func save(_ password: String) {
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-        var item = query
-        item[kSecValueData as String] = data
-        SecItemAdd(item as CFDictionary, nil)
-    }
-
-    static func load() -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        let port = rdpview_local_port()
+        if localPort != port { localPort = port }
     }
 }
