@@ -12,11 +12,13 @@ for project in windows-bridge windows-launcher; do
     DOTNET_ROLL_FORWARD=Major dotnet run --project "$project" -- --self-test
 done
 
-export DECK_STATIC="${DECK_STATIC:-$(cd .. && pwd)/deck/internal/web/static}"
+DECK_STATIC="${DECK_STATIC:-../deck/internal/web/static}"
 if [[ ! -f "$DECK_STATIC/index.html" ]]; then
     echo "Set DECK_STATIC to Deck's internal/web/static directory." >&2
     exit 1
 fi
+DECK_STATIC=$(cd "$DECK_STATIC" && pwd)
+export DECK_STATIC
 (
     cd windows-bridge/mobile
     npm ci --ignore-scripts --no-audit --no-fund
