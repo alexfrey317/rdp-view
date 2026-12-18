@@ -1,3 +1,4 @@
+mod desktop;
 mod dvc;
 mod framing;
 mod session;
@@ -35,6 +36,7 @@ pub extern "C" fn rdpview_start(
     password: *const c_char,
     domain: *const c_char,
     remote_target_port: u16,
+    desktop: u8,
 ) -> i32 {
     rdpview_stop();
 
@@ -47,6 +49,7 @@ pub extern "C" fn rdpview_start(
     }
 
     let params = ConnectParams {
+        desktop: desktop != 0,
         host,
         port: if port == 0 { 3389 } else { port },
         username,
@@ -55,12 +58,13 @@ pub extern "C" fn rdpview_start(
         remote_target_port: if remote_target_port == 0 { 3190 } else { remote_target_port },
     };
 
-    let handle = SessionHandle::new(params.remote_target_port);
+    let (input, events) = tokio::sync::mpsc::channel(64);
+    let handle = SessionHandle::new(params.remote_target_port, params.desktop.then(|| desktop::Desktop::new(input)));
     if let Ok(mut guard) = CURRENT.lock() {
         *guard = Some(handle.clone());
     }
 
-    runtime().spawn(run_session(params, handle));
+    runtime().spawn(run_session(params, handle, events));
     0
 }
 
