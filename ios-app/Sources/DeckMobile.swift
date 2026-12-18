@@ -58,7 +58,7 @@ struct DeckMobile: View {
                         Self.send(["type": "frame", "width": Int(bounds.size.width), "height": Int(bounds.size.height)])
                         deadline = .now + .seconds(12)
                     }
-                    try? await Task.sleep(nanoseconds: failed ? 500_000_000 : 70_000_000)
+                    try? await Task.sleep(nanoseconds: failed ? 500_000_000 : 16_000_000)
                 }
             }
             .id(retry)
@@ -125,7 +125,7 @@ private final class DeckInputView: UIImageView, UIKeyInput {
     @objc private func scroll(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: self)
         let now = ProcessInfo.processInfo.systemUptime
-        if gesture.state == .changed && now - lastScroll < 0.05 { return }
+        if gesture.state == .changed && now - lastScroll < 0.025 { return }
         let delta = gesture.translation(in: self)
         guard delta != .zero else { return }
         if DeckMobile.send(["type": "scroll", "x": point.x, "y": point.y,
