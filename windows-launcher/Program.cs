@@ -46,9 +46,21 @@ internal static class Program
         if (args.Contains("--self-test"))
             return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldDeck) &&
                 !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
-                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) ? 0 : 1;
+                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) &&
+                WindowLayout.SelfTest() ? 0 : 1;
 
-        if (!IsPhoneSession()) return 0;
+        if (args.Contains("--arrange")) // for a shortcut, and for testing outside an RDP session
+        {
+            WindowLayout.Arrange();
+            return 0;
+        }
+
+        if (!IsPhoneSession())
+        {
+            // An ordinary RDP client: put the windows back where they belong.
+            if (Matches(Info.ConnectState) && Matches(Info.ClientProtocolType)) WindowLayout.Arrange();
+            return 0;
+        }
 
         using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
             "--ports=3190,3191");
