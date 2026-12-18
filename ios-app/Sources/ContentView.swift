@@ -35,6 +35,7 @@ struct ContentView: View {
                 if let stored = try LoginStore.load() {
                     login = stored
                     saved = true
+                    connect()  // A home screen icon opens straight into its app.
                 }
             } catch {
                 notice = "Couldn’t read Keychain. Sign in again."
