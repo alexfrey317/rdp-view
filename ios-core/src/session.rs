@@ -35,7 +35,7 @@ pub const DECK: u16 = 3191;
 
 pub struct SessionHandle {
     pub deck_frame: Mutex<Option<Vec<u8>>>,
-    pub deck_input: mpsc::Sender<Vec<u8>>,
+    deck_input: mpsc::Sender<Vec<u8>>,
     deck_events: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     pub desktop: Option<Desktop>,
     local_port: AtomicU16,
@@ -75,6 +75,17 @@ impl SessionHandle {
 
     pub fn set_target_port(&self, port: u16) {
         self.target_port.store(port, Ordering::SeqCst);
+    }
+
+    pub fn try_deck_input(&self, command: Vec<u8>) -> bool {
+        let status = self.status.lock().unwrap();
+        *status == "ready" && self.deck_input.try_send(command).is_ok()
+    }
+
+    fn reset_deck(&self, commands: &mut mpsc::Receiver<Vec<u8>>) {
+        self.set_status("waiting for windows bridge");
+        while commands.try_recv().is_ok() {}
+        *self.deck_frame.lock().unwrap() = None;
     }
 
     pub fn stop(&self) {
@@ -313,9 +324,15 @@ async fn run_session_inner(
         Arc::new(Mutex::new(HashMap::new()));
     let next_stream_id = Arc::new(AtomicU32::new(1));
     let mut dvc_channel_id: Option<u32> = None;
+    let bridge_timeout = std::time::Duration::from_secs(25);
+    let mut deadline = tokio::time::Instant::now() + bridge_timeout;
+    let mut awaiting_deck = deck;
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if awaiting_deck => {
+                return Err("Deck bridge timeout".into());
+            }
             Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() && out_frame_rx.is_empty() => {
                 let _ = out_frame_tx.send(Frame { kind: FrameType::Data, stream_id: 0, payload });
             }
@@ -377,7 +394,16 @@ async fn run_session_inner(
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
-                    DvcEvent::Closed if deck => return Err("Deck disconnected".into()),
+                    DvcEvent::Closed if deck => {
+                        // A reconnect gets a new renderer. Discard any gestures meant for the old one.
+                        dvc_channel_id = None;
+                        if !awaiting_deck {
+                            awaiting_deck = true;
+                            deadline = tokio::time::Instant::now() + bridge_timeout;
+                        }
+                        handle.reset_deck(&mut deck_events);
+                        while out_frame_rx.try_recv().is_ok() {}
+                    }
                     DvcEvent::Closed => {
                         dvc_channel_id = None;
                         handle.set_status("waiting for windows bridge");
@@ -390,6 +416,7 @@ async fn run_session_inner(
                             return Err("Deck renderer unavailable".into());
                         }
                         if frame.kind == FrameType::Data && frame.stream_id == 0 && frame.payload.len() <= 2097152 {
+                            awaiting_deck = false;
                             *handle.deck_frame.lock().unwrap() = Some(frame.payload);
                         }
                     }
@@ -446,5 +473,27 @@ async fn run_session_inner(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_reconnect_drops_old_input_and_frames() {
+        let handle = SessionHandle::new(DECK, None);
+        let mut commands = handle.deck_events.lock().unwrap().take().unwrap();
+        handle.set_status("ready");
+        *handle.deck_frame.lock().unwrap() = Some(vec![1, 2, 3]);
+        assert!(handle.try_deck_input(vec![42]));
+        handle.reset_deck(&mut commands);
+        assert_eq!(handle.status(), "waiting for windows bridge");
+        assert!(!handle.try_deck_input(vec![3]));
+        assert!(commands.try_recv().is_err());
+        assert!(handle.deck_frame.lock().unwrap().is_none());
+        handle.set_status("ready");
+        assert!(handle.try_deck_input(vec![7]));
+        assert_eq!(commands.try_recv().unwrap(), vec![7]);
     }
 }

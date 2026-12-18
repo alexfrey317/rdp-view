@@ -88,7 +88,7 @@ struct ContentView: View {
                     Button("Cancel") { bridge.disconnect() }
                 } else {
                     if bridge.status.hasPrefix("error") {
-                        Text("Connection failed. Check your VPN, workstation and sign-in.")
+                        Text(bridge.connectionError)
                             .font(.callout).foregroundStyle(.red)
                     }
                     Picker("Connect to", selection: $deck) {

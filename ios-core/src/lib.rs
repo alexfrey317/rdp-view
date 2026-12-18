@@ -143,7 +143,7 @@ pub unsafe extern "C" fn rdpview_deck_input(input: *const c_char) -> u8 {
     let guard = CURRENT.lock().unwrap();
     guard
         .as_ref()
-        .is_some_and(|h| h.deck_input.try_send(command.into_bytes()).is_ok()) as u8
+        .is_some_and(|h| h.try_deck_input(command.into_bytes())) as u8
 }
 
 /// # Safety

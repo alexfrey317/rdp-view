@@ -9,6 +9,21 @@ final class RdpBridge: ObservableObject {
     private(set) var deck = false
     private var timer: Timer?
 
+    var connectionError: String {
+        if deck {
+            switch status {
+            case "error: Deck bridge timeout": return "Windows signed in, but the Deck bridge didn’t open."
+            case "error: Deck renderer unavailable": return "The Deck renderer stopped on Windows."
+            case let s where s.hasPrefix("error: active_stage"):
+                return "Deck disconnected while reading the RDP display."
+            case let s where s.hasPrefix("error: read_pdu") || s.hasPrefix("error: tls write"):
+                return "The RDP connection to Deck was interrupted."
+            default: break
+            }
+        }
+        return "Connection failed. Check your VPN, workstation and sign-in."
+    }
+
     // Keep the web view mounted across a temporary virtual channel interruption.
     var hasWorkspace: Bool {
         if deck { return status == "ready" }
