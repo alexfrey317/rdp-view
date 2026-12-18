@@ -3,14 +3,13 @@ import WebKit
 
 struct WebAppView: View {
     let url: URL
-    let app: TargetApp
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
 
     var body: some View {
         ZStack {
-            WebPage(url: url, app: app) { success in
+            WebPage(url: url) { success in
                 loading = false
                 failed = !success
             }
@@ -18,11 +17,11 @@ struct WebAppView: View {
             .opacity(loading || failed ? 0 : 1)
 
             if loading {
-                ProgressView("Opening \(app.rawValue)…")
+                ProgressView("Opening Progress…")
             } else if failed {
                 VStack(spacing: 16) {
                     Image(systemName: "wifi.exclamationmark").font(.largeTitle)
-                    Text("\(app.rawValue) didn’t finish loading.").font(.headline)
+                    Text("Progress didn’t finish loading.").font(.headline)
                     Button("Try again") {
                         loading = true
                         failed = false
@@ -43,10 +42,9 @@ struct WebAppView: View {
 
 private struct WebPage: UIViewRepresentable {
     let url: URL
-    let app: TargetApp
     let completion: (Bool) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(app: app, completion: completion) }
+    func makeCoordinator() -> Coordinator { Coordinator(completion: completion) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -66,16 +64,13 @@ private struct WebPage: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
-        let app: TargetApp
         let completion: (Bool) -> Void
 
-        init(app: TargetApp, completion: @escaping (Bool) -> Void) {
-            self.app = app
+        init(completion: @escaping (Bool) -> Void) {
             self.completion = completion
         }
 
         func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
-            guard app == .progress else { completion(true); return }
             web.callAsyncJavaScript("""
                   if (!document.querySelector('#board-view')) return true;
                   if (!document.querySelector('link[href="/app.css"]')?.sheet) return false;

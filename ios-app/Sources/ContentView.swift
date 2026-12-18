@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @AppStorage("rdp_default_app") private var target = TargetApp.progress
+    @State private var showDeck = false
     @State private var login = Login()
     @State private var saved = false
     @State private var remember = true
@@ -12,13 +12,21 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if bridge.isReady, let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
+            if bridge.hasWorkspace, let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
                 workspace(url)
+                    .overlay(alignment: .top) {
+                        if bridge.status != "ready" {
+                            ProgressView("Reconnecting…")
+                                .padding().background(.regularMaterial, in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                    }
             } else {
                 signIn
             }
         }
         .tint(.indigo)
+        .sheet(isPresented: $showDeck) { DeckLink() }
         .onAppear {
             guard !loaded else { return }
             loaded = true
@@ -73,10 +81,6 @@ struct ContentView: View {
                                 in: RoundedRectangle(cornerRadius: 18))
                     .disabled(busy)
                 }
-                Picker("Open", selection: $target) {
-                    ForEach(TargetApp.allCases) { app in Text(app.rawValue).tag(app) }
-                }.pickerStyle(.segmented).disabled(busy)
-
                 if !notice.isEmpty { Text(notice).font(.callout).foregroundStyle(.secondary) }
                 if busy {
                     HStack { ProgressView(); Text(bridge.status.capitalized) }
@@ -87,9 +91,10 @@ struct ContentView: View {
                             .font(.callout).foregroundStyle(.red)
                     }
                     Button(action: connect) {
-                        Text("Connect to \(target.rawValue)").font(.headline).frame(maxWidth: .infinity)
+                        Text("Connect to Progress").font(.headline).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
+                    Button("Deck phone app") { showDeck = true }
                     if saved {
                         Button("Forget sign-in", role: .destructive) {
                             do {
@@ -124,25 +129,20 @@ struct ContentView: View {
             }
         }
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
-                       username: login.username, password: login.password, app: target)
+                       username: login.username, password: login.password)
         if !saved { login.password = "" }
     }
 
     private func workspace(_ url: URL) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                ForEach(TargetApp.allCases) { app in
-                    Button {
-                        if app != bridge.selectedApp { bridge.switchApp(app) }
-                    } label: {
-                        Label(app.rawValue, systemImage: app == .progress ? "checkmark.circle" : "rectangle.stack")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .overlay(alignment: .bottom) {
-                                if app == bridge.selectedApp { Capsule().fill(.indigo).frame(height: 3) }
-                            }
-                    }
-                    .foregroundStyle(app == bridge.selectedApp ? Color.primary : Color.secondary)
+                Label("Progress", systemImage: "checkmark.circle")
+                    .font(.headline)
+                Spacer()
+                Button { showDeck = true } label: {
+                    Label("Deck", systemImage: "rectangle.stack")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
                 }
                 Menu {
                     Button { bridge.reloadToken = UUID() } label: { Label("Reload", systemImage: "arrow.clockwise") }
@@ -154,7 +154,7 @@ struct ContentView: View {
                 }.accessibilityLabel("Connection options")
             }.padding(.horizontal, 10)
             Divider()
-            WebAppView(url: url, app: bridge.selectedApp)
+            WebAppView(url: url)
                 .id(bridge.reloadToken)
         }
     }
