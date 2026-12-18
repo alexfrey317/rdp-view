@@ -6,6 +6,7 @@ const { readFileSync } = require('node:fs');
 const { once } = require('node:events');
 
 test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout: 30000}, async t => {
+    let navigation = false;
     let compact = false;
     let chat = false;
     let tasks = false;
@@ -19,6 +20,27 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             return res.end();
         }
         res.setHeader('Content-Type', 'text/html');
+        if (navigation) return res.end(`<meta name="viewport" content="width=device-width">
+            <body style="margin:0"><div id="app"><header id="deckbtn" style="height:80px"></header>
+            <section id="view-tasks" style="height:calc(100vh - 80px);overflow:auto">
+            <div id="tasks"><div class="block" data-id="a"><div class="row" style="height:100px">Task</div></div></div>
+            <div style="height:1200px"></div><div class="newwrap" style="height:64px"></div>
+            </section><div id="mlist" hidden style="height:calc(100vh - 180px);overflow:auto">
+            <div style="height:9000px;background:linear-gradient(gray,white)">Chat</div></div>
+            <div id="sheet" hidden style="position:fixed;inset:0;background:blue"></div></div>
+            <script>
+                const ui = {view:'tasks'}, tasksView = document.querySelector('#view-tasks');
+                function openTask(id) {
+                    if (id !== 'a') throw Error('wrong task');
+                    ui.view = 'task'; ui.pane = 'chat';
+                    tasksView.hidden = true; mlist.hidden = false;
+                }
+                function goBack() {
+                    ui.view = 'tasks'; tasksView.hidden = false; mlist.hidden = true;
+                }
+                deckbtn.onclick = () => {sheet.hidden = false};
+                sheet.onclick = () => {sheet.hidden = true};
+            </script>`);
         if (compact) return res.end(`<meta name="viewport" content="width=device-width">
             <body style="margin:0"><div id="app"><header id="deckbtn" style="height:80px"></header>
             <section id="mlist" style="height:calc(100vh - 180px);overflow:auto">
@@ -89,8 +111,27 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
             assert.ok([0,132].includes(buf[4]));
             status = buf[4];
         }
+        // Focus can be reported by a heartbeat before the caret is painted.
+        if (status === 133 && buf[4] === 1 && command && buf.length === 5)
+            return frame(status, null, viewport);
         assert.equal(buf[4], status);
-        if (status === 132 || status === 133) {
+        if (navigation) {
+            if (status === 64 || (status === 0 && buf.length > 5)) {
+                assert.equal(buf.readUInt16BE(5), 0xffd8, 'first screen arrives before the scroll buffer');
+                ack = 0;
+            } else if (status > 127) {
+                const skip = status === 196 ? 16 : status === 131 ? 2 : 0;
+                prefix = buf.readUInt32BE(13);
+                assert.equal(buf.readUInt32BE(9), prefix ? ack : 0);
+                image = Buffer.concat([prefix ? image.subarray(0,prefix) : Buffer.alloc(0), buf.subarray(17 + skip)]);
+                ack = buf.readUInt32BE(5);
+                if (status === 196) {
+                    pane = buf.readUInt32BE(21);
+                    assert.equal(image.readUInt32BE(20), 2200 * 3);
+                }
+                if (status === 131) assert.equal(image.readUInt32BE(20), 1444 * 3);
+            }
+        } else if (status === 132 || status === 133) {
             const base = buf.readUInt32BE(9);
             prefix = buf.readUInt32BE(13);
             assert.equal(base, prefix ? ack : 0);
@@ -187,6 +228,19 @@ test('Deck frames, keyboard, scrolling, reload and unavailable server', {timeout
     await conversation(132);
     assert.equal(above + below, 0, 'a short chat fits exactly including trailing margin');
     compact = false;
+    navigation = true;
+    send({type:'reload'});
+    const navigate = (status, command) => frame(status, command, {localList:true, chatWindow:true, navigation:true, ack});
+    await navigate(131);
+    await navigate(64, {type:'tap',x:24,y:110,listHeight:1444});
+    await navigate(196);
+    await navigate(128, {type:'tap',x:20,y:20,listHeight:2200,pane,above:0});
+    await navigate(0, {type:'back'});
+    await navigate(196, {type:'tap',x:20,y:20,listHeight:0});
+    assert.ok(await navigate(0, {type:'back'}) > 5, 'return to list sends an immediate preview');
+    await navigate(131);
+    await navigate(0, {type:'back'});
+    navigation = false;
     noise = true;
     send({type:'reload'});
     await frame(0);

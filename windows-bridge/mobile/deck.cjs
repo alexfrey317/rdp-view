@@ -48,6 +48,46 @@ async function run() {
         let latest, previous, timer, displayScale, viewport;
         let localList = false, oversizedView;
         let chatWindow = false, ack, lastPixels;
+        let navigation = false, preview;
+        // Deck's own gesture delegates to goBack(), which also knows whether
+        // the Deck screen was opened from a task or from the task list.
+        function backAction(commit = false) {
+            const enabled = typeof goBack === 'function' && typeof ui !== 'undefined' &&
+                (ui.view === 'task' || ui.view === 'deck') &&
+                !document.querySelector('#sheet:not([hidden])') && getSelection().isCollapsed;
+            if (commit && enabled) goBack();
+            return enabled;
+        }
+        async function navigate(back, x, y) {
+            const selected = back ? await page.evaluate(backAction, true) : await page.evaluate(({x,y}) => {
+                if (typeof ui === 'undefined' || ui.view !== 'tasks' || ui.hold ||
+                    typeof openTask !== 'function' || document.querySelector('#sheet:not([hidden])')) return false;
+                const row = document.elementFromPoint(x,y)?.closest('#tasks .block .row');
+                if (!row || row.classList.contains('open')) return false;
+                openTask(row.parentElement.dataset.id);
+                return true;
+            }, {x,y});
+            if (!selected) return false;
+            // Show the visible area without waiting for the full scroll buffer.
+            clearTimeout(timer);
+            await cdp.send('Page.stopScreencast');
+            if (page.viewportSize().height !== viewport.height) await page.setViewportSize(viewport);
+            await page.evaluate(async () => {
+                if (ui.busy) await Promise.race([ui.busy.done, new Promise(done => setTimeout(done, 1200))]);
+            });
+            const shot = await cdp.send('Page.captureScreenshot', {
+                format:'jpeg', quality:90, fromSurface:true, captureBeyondViewport:false
+            });
+            if (!loaded || !onDeck()) throw Error('Left Deck');
+            const pixels = Buffer.from(shot.data, 'base64');
+            preview = pixels.length < 2097152 ? pixels : undefined;
+            await startFrames(viewport.width, viewport.height, displayScale);
+            if (waiting) {
+                timer = setTimeout(() => void flush(true), 2500);
+                void flush();
+            }
+            return true;
+        }
         let sequence = 0, pane = 0, paneKey;
         let waiting = false, refreshAt = 0;
         let writing = Promise.resolve();
@@ -91,6 +131,15 @@ async function run() {
         // One pending request bounds the stream on slow links. Keep only the newest paint.
         async function sendLatest(heartbeat) {
             if (!waiting) return;
+            if (preview && loaded && onDeck()) {
+                waiting = false;
+                clearTimeout(timer);
+                const pixels = preview;
+                preview = undefined;
+                lastPixels = undefined;
+                await reply(await page.evaluate(backAction) ? 64 : 0, pixels);
+                return;
+            }
             // Only an already-displayed image can be acknowledged without an image.
             if (!loaded || !onDeck() || (heartbeat && !latest)) {
                 waiting = false;
@@ -173,6 +222,7 @@ async function run() {
                     status |= 3;
                     parts.push(Buffer.from([top, bottom]));
                 }
+                if (pixels && navigation && await page.evaluate(backAction)) status |= 64;
                 await reply(status, pixels ? Buffer.concat([...parts, pixels]) : undefined);
                 if (pixels) refreshAt = Date.now() + 10000;
                 lastGeometry = current;
@@ -232,6 +282,7 @@ async function run() {
                         const scale = Math.round(clamp(event.scale ?? 3, 1, 3));
                         const resized = width !== viewport?.width || height !== viewport?.height ||
                             localList !== !!event.localList || chatWindow !== (event.chatWindow === true);
+                        navigation = event.navigation === true;
                         chatWindow = event.chatWindow === true;
                         ack = event.ack;
                         if (chatWindow && ack !== sequence) previous = undefined;
@@ -239,6 +290,7 @@ async function run() {
                         localList = !!event.localList;
                         if (!loaded || resized || displayScale !== scale) {
                             await cdp.send('Page.stopScreencast');
+                            preview = undefined;
                             oversizedView = undefined;
                             lastPixels = undefined;
                             paneKey = undefined;
@@ -279,6 +331,12 @@ async function run() {
                         if (waiting) {
                             waiting = false;
                             await reply(0);
+                        }
+                        break;
+                    case 'back':
+                        if (loaded && navigation) {
+                            writing = writing.then(() => navigate(true));
+                            await writing;
                         }
                         break;
                     case 'shift': {
@@ -322,6 +380,11 @@ async function run() {
                             return !!list?.clientHeight && Math.round(list.scrollTop) === above &&
                                 (typeof ui === 'undefined' || ui.pane === key);
                         }, {isChat:!!event.pane, above:event.above, key:paneKey})) break;
+                        if (navigation && !event.pane) {
+                            // Don't attach a new layout to an in-flight paint of the task list.
+                            writing = writing.then(() => navigate(false, x, y));
+                            if (await writing) break;
+                        }
                         await page.touchscreen.tap(x, y);
                         break;
                     }
@@ -342,7 +405,7 @@ async function run() {
                     case 'backspace': if (loaded) await page.keyboard.press('Backspace'); break;
                 }
             } catch {
-                if (event.type === 'shift') writing = Promise.resolve();
+                if (['shift', 'tap', 'back'].includes(event.type)) writing = Promise.resolve();
                 loaded = false;
                 if (event.type === 'frame' || waiting) {
                     waiting = false;
