@@ -7,6 +7,7 @@ struct DeckMobile: View {
     @State private var image: UIImage?
     @State private var typing = false
     @State private var failed = false
+    @State private var retry = 0
 
     @discardableResult
     static func send(_ input: [String: Any]) -> Bool {
@@ -26,6 +27,7 @@ struct DeckMobile: View {
                             Text("Couldn’t load Deck on the workstation.")
                             Button("Try again") {
                                 failed = false
+                                retry += 1
                                 Self.send(["type": "reload"])
                             }
                         } else {
@@ -39,24 +41,27 @@ struct DeckMobile: View {
             .task(id: phase == .active ? bounds.size : .zero) {
                 guard phase == .active, bounds.size.width > 0, bounds.size.height > 0 else { return }
                 var buffer = [UInt8](repeating: 0, count: 2_097_152)
-                var pending = 0
+                var deadline = ContinuousClock.now
+                var waiting = false
                 while !Task.isCancelled {
                     let count = buffer.withUnsafeMutableBufferPointer { rdpview_deck_frame($0.baseAddress, $0.count) }
                     if count > 0 {
-                        pending = 0
+                        waiting = false
+                        deadline = .now
                         failed = buffer[0] == 2
                         typing = buffer[0] == 1
                         if count > 1 { image = UIImage(data: Data(buffer[1..<count])) }
                     }
-                    if pending == 0 || pending >= 150 {
-                        if pending >= 150 { failed = true }
+                    if ContinuousClock.now >= deadline {
+                        if waiting { failed = true }
+                        waiting = true
                         Self.send(["type": "frame", "width": Int(bounds.size.width), "height": Int(bounds.size.height)])
-                        pending = 0
+                        deadline = .now + .seconds(12)
                     }
-                    pending += 1
                     try? await Task.sleep(nanoseconds: failed ? 500_000_000 : 70_000_000)
                 }
             }
+            .id(retry)
         }
     }
 }
@@ -67,9 +72,13 @@ private struct DeckSurface: UIViewRepresentable {
     let showOptions: () -> Void
 
     func makeUIView(context: Context) -> DeckInputView {
-        let view = DeckInputView()
+        let view = DeckInputView(frame: .zero)
         view.showOptions = showOptions
         return view
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: DeckInputView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 
     func updateUIView(_ view: DeckInputView, context: Context) {
@@ -90,8 +99,8 @@ private final class DeckInputView: UIImageView, UIKeyInput {
     }
     func deleteBackward() { DeckMobile.send(["type": "backspace"]) }
 
-    init() {
-        super.init(frame: .zero)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
         isUserInteractionEnabled = true
         let menu = UITapGestureRecognizer(target: self, action: #selector(options))
         menu.numberOfTouchesRequired = 2
@@ -111,11 +120,17 @@ private final class DeckInputView: UIImageView, UIKeyInput {
         DeckMobile.send(["type": "tap", "x": point.x, "y": point.y])
     }
 
+    private var lastScroll: TimeInterval = 0
+
     @objc private func scroll(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: self)
+        let now = ProcessInfo.processInfo.systemUptime
+        if gesture.state == .changed && now - lastScroll < 0.05 { return }
         let delta = gesture.translation(in: self)
+        guard delta != .zero else { return }
         if DeckMobile.send(["type": "scroll", "x": point.x, "y": point.y,
                             "dx": -delta.x, "dy": -delta.y]) {
+            lastScroll = now
             gesture.setTranslation(.zero, in: self)
         }
     }

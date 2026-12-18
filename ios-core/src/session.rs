@@ -316,7 +316,7 @@ async fn run_session_inner(
 
     loop {
         tokio::select! {
-            Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() => {
+            Some(payload) = deck_events.recv(), if deck && dvc_channel_id.is_some() && out_frame_rx.is_empty() => {
                 let _ = out_frame_tx.send(Frame { kind: FrameType::Data, stream_id: 0, payload });
             }
             accepted = async { listener.as_ref().unwrap().accept().await }, if !deck && dvc_channel_id.is_some() => {
@@ -377,6 +377,7 @@ async fn run_session_inner(
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
+                    DvcEvent::Closed if deck => return Err("Deck disconnected".into()),
                     DvcEvent::Closed => {
                         dvc_channel_id = None;
                         handle.set_status("waiting for windows bridge");
