@@ -58,8 +58,10 @@ private struct WebPage: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator
+        web.scrollView.delaysContentTouches = false
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.options))
         tap.numberOfTouchesRequired = 2
+        tap.delaysTouchesEnded = false
         web.addGestureRecognizer(tap)
         web.allowsBackForwardNavigationGestures = true
         web.load(URLRequest(url: url, timeoutInterval: 18))
@@ -90,11 +92,19 @@ private struct WebPage: UIViewRepresentable {
                   if (!document.querySelector('#board-view')) return true;
                   if (!document.querySelector('link[href="/app.css"]')?.sheet) return false;
                   const week = document.querySelector('#week-label');
-                  if (!week) return true;
-                  for (let i = 0; i < 60 && !week.textContent.trim(); i++) {
-                    await new Promise(resolve => setTimeout(resolve, 200));
-                  }
-                  return !!week.textContent.trim();
+                  if (!week || week.textContent.trim()) return true;
+                  return await new Promise(resolve => {
+                    const observer = new MutationObserver(() => {
+                      if (week.textContent.trim()) finish(true);
+                    });
+                    const timeout = setTimeout(() => finish(false), 12000);
+                    function finish(ready) {
+                      observer.disconnect();
+                      clearTimeout(timeout);
+                      resolve(ready);
+                    }
+                    observer.observe(week, {childList:true, characterData:true, subtree:true});
+                  });
                 """, arguments: [:], in: nil, in: .page) { [weak self] result in
                     switch result {
                     case .success(let value): self?.completion(value as? Bool == true)

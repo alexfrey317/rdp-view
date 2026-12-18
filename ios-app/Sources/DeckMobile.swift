@@ -3,6 +3,7 @@ import SwiftUI
 struct DeckMobile: View {
     let showOptions: () -> Void
     let disconnect: () -> Void
+    @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var phase
     @State private var image: UIImage?
     @State private var typing = false
@@ -50,7 +51,6 @@ struct DeckMobile: View {
                         deadline = .now
                         failed = buffer[0] == 2
                         typing = buffer[0] == 1
-                        if count > 1 { image = UIImage(data: Data(buffer[1..<count])) }
                     }
                     if ContinuousClock.now >= deadline {
                         if waiting { failed = true }
@@ -58,7 +58,14 @@ struct DeckMobile: View {
                         Self.send(["type": "frame", "width": Int(bounds.size.width), "height": Int(bounds.size.height)])
                         deadline = .now + .seconds(12)
                     }
-                    try? await Task.sleep(nanoseconds: failed ? 500_000_000 : 16_000_000)
+                    // Request the next paint before decoding this one off the UI thread.
+                    if count > 1, let frame = UIImage(data: Data(buffer[1..<count]), scale: scale) {
+                        let ready = await frame.byPreparingForDisplay()
+                        guard !Task.isCancelled else { return }
+                        image = ready ?? frame
+                    } else {
+                        try? await Task.sleep(nanoseconds: failed ? 500_000_000 : 8_000_000)
+                    }
                 }
             }
             .id(retry)
