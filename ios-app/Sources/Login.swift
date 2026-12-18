@@ -31,17 +31,24 @@ enum LoginStore {
 
     static func load() throws -> Login? {
         if let data = try read("login") {
-            return try JSONDecoder().decode(Login.self, from: data)
+            let login = try JSONDecoder().decode(Login.self, from: data)
+            try? removeLegacy()
+            return login
         }
         let defaults = UserDefaults.standard
         guard let username = defaults.string(forKey: "rdp_username") else { return nil }
-        defaults.removeObject(forKey: "rdp_username")
         guard let data = try read("rdp-password"),
-              let password = String(data: data, encoding: .utf8) else { return nil }
+              let password = String(data: data, encoding: .utf8) else {
+            try removeLegacy()
+            return nil
+        }
         let login = Login(host: defaults.string(forKey: "rdp_host") ?? "",
                           domain: defaults.string(forKey: "rdp_domain") ?? "",
                           username: username, password: password)
-        guard login.valid else { return nil }
+        guard login.valid else {
+            try removeLegacy()
+            return nil
+        }
         try save(login)
         return login
     }
@@ -57,7 +64,7 @@ enum LoginStore {
             status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw CocoaError(.fileWriteNoPermission) }
-        try removeLegacy()
+        try? removeLegacy()
     }
 
     private static func removeLegacy() throws {

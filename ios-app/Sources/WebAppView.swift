@@ -76,8 +76,7 @@ private struct WebPage: UIViewRepresentable {
 
         func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
             guard app == .progress else { completion(true); return }
-            web.evaluateJavaScript("""
-                (() => {
+            web.callAsyncJavaScript("""
                   if (!document.querySelector('#board-view')) return true;
                   if (!document.querySelector('link[href="/app.css"]')?.sheet) return false;
                   const style = document.createElement('style');
@@ -88,9 +87,18 @@ private struct WebPage: UIViewRepresentable {
                     header .tabs button { min-height: 32px; padding-inline: 10px }
                   }`;
                   document.head.append(style);
-                  return true;
-                })()
-                """) { [weak self] value, _ in self?.completion(value as? Bool == true) }
+                  const week = document.querySelector('#week-label');
+                  if (!week) return true;
+                  for (let i = 0; i < 60 && !week.textContent.trim(); i++) {
+                    await new Promise(resolve => setTimeout(resolve, 200));
+                  }
+                  return !!week.textContent.trim();
+                """, arguments: [:], in: nil, in: .page) { [weak self] result in
+                    switch result {
+                    case .success(let value): self?.completion(value as? Bool == true)
+                    case .failure: self?.completion(false)
+                    }
+                }
         }
 
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
