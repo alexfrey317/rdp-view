@@ -173,13 +173,22 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
         let menu = UITapGestureRecognizer(target: self, action: #selector(options))
         menu.numberOfTouchesRequired = 2
         addGestureRecognizer(menu)
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tap))
+        tap.cancelsTouchesInView = false
+        addGestureRecognizer(tap)
         list.contentInsetAdjustmentBehavior = .never
         list.delegate = self
         list.addSubview(rows)
         addSubview(list)
         addSubview(header)
         addSubview(footer)
+        jump.setImage(UIImage(systemName: "arrow.down"), for: .normal)
+        jump.accessibilityLabel = "Go to the latest message"
+        jump.backgroundColor = .secondarySystemBackground
+        jump.layer.cornerRadius = 18
+        jump.addTarget(self, action: #selector(latest), for: .touchUpInside)
+        jump.isHidden = true
+        addSubview(jump)
         let pan = remotePan
         pan.maximumNumberOfTouches = 1
         addGestureRecognizer(pan)
@@ -193,6 +202,7 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
 
     @objc private func tap(_ gesture: UITapGestureRecognizer) {
         var point = gesture.location(in: self)
+        if !jump.isHidden && jump.frame.contains(point) { return }
         if let bands {
             let (top, bottom) = (bands.top, bands.bottom)
             if point.y >= bounds.height - bottom {
@@ -208,6 +218,24 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
                          "pane": bands?.pane ?? 0, "above": bands?.above ?? 0])
     }
 
+    private var jumpingTo: UInt32?
+    private let jump = UIButton(type: .system)
+    @objc private func latest() {
+        guard let window = bands, window.pane != 0 else { return }
+        if window.below == 0 {
+            list.setContentOffset(CGPoint(x: 0, y: max(0, list.contentSize.height - list.bounds.height)), animated: true)
+        } else {
+            if DeckMobile.send(["type": "shift", "pane": window.pane, "above": window.above, "latest": true]) {
+                jumpingTo = window.pane
+            }
+        }
+    }
+
+    private func updateJump() {
+        let remaining = list.contentSize.height - list.bounds.height - list.contentOffset.y
+        jump.isHidden = (bands?.pane ?? 0) == 0 || (bands?.below == 0 && remaining < 60)
+    }
+
     private let list = UIScrollView()
     private let rows = UIView()
     private let header = UIView()
@@ -218,27 +246,40 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
     private var pendingOffset: CGFloat?
     private var lastRequest: TimeInterval = 0
     private var taskOffset: CGFloat = 0
+    private var savedChat: (window: ScrollWindow, offset: CGFloat, atEnd: Bool)?
 
     func display(_ frame: UIImage, pinned: ScrollWindow?) {
-        if bands?.pane == 0 { taskOffset = list.contentOffset.y }
+        if let current = bands {
+            if current.pane == 0 {
+                taskOffset = list.contentOffset.y
+            } else {
+                let remaining = list.contentSize.height - list.bounds.height - list.contentOffset.y
+                savedChat = (current, list.contentOffset.y, current.below == 0 && remaining < 30)
+            }
+        }
+        pendingOffset = nil
         if let next = pinned {
             let maxY = max(0, frame.size.height - bounds.height)
             if next.pane == 0 {
                 if bands?.pane != 0 { pendingOffset = taskOffset }
-            } else if let old = bands, old.pane == next.pane {
-                let wasAtEnd = old.below == 0 && list.contentSize.height - list.bounds.height - list.contentOffset.y < 30
+            } else if let savedChat, savedChat.window.pane == next.pane {
+                let old = savedChat.window
                 let shift = old.above - next.above
-                if wasAtEnd && !list.isDragging && !list.isDecelerating && next.below == 0 {
+                if jumpingTo == next.pane && next.below == 0 {
+                    jumpingTo = nil
                     pendingOffset = maxY
-                } else if shift != 0 {
+                } else if savedChat.atEnd && !list.isDragging && !list.isDecelerating && next.below == 0 {
+                    pendingOffset = maxY
+                } else if shift != 0 || bands == nil {
                     // History can be inserted above the reading position.
-                    let prepended = next.above > old.above && next.below == old.below
-                    pendingOffset = list.contentOffset.y + (prepended ? 0 : shift)
+                    let prepended = old.below > 0 && next.above > old.above && next.below == old.below
+                    pendingOffset = savedChat.offset + (prepended ? 0 : shift)
                 }
             } else {
                 pendingOffset = next.below == 0 ? maxY : maxY / 2
             }
         }
+        if pinned?.pane != jumpingTo { jumpingTo = nil }
         fullHeight = frame.size.height
         bands = pinned
         image = pinned == nil ? frame : nil
@@ -248,6 +289,7 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
         header.isHidden = pinned == nil
         footer.isHidden = pinned == nil
         list.isHidden = pinned == nil
+        if pinned == nil { jump.isHidden = true }
         remotePan.isEnabled = pinned == nil
         setNeedsLayout()
     }
@@ -278,9 +320,12 @@ private final class DeckInputView: UIImageView, UIKeyInput, UIScrollViewDelegate
                 list.contentOffset = CGPoint(x: 0, y: bottomOffset)
             }
         }
+        jump.frame = CGRect(x: width / 2 - 18, y: list.frame.maxY - 48, width: 36, height: 36)
+        updateJump()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        updateJump()
         guard let window = bands, window.pane != 0, pendingOffset == nil,
               list.isDragging || list.isDecelerating else { return }
         let y = list.contentOffset.y
