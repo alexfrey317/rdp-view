@@ -23,9 +23,6 @@ internal static class WindowLayout
     [DllImport("user32.dll")] private static extern nint MonitorFromWindow(nint window, uint flags);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")] private static extern bool IsZoomed(nint window);
-    [DllImport("user32.dll")] private static extern bool IsIconic(nint window);
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out Rect rect);
-    [DllImport("user32.dll")] private static extern nint GetWindow(nint window, uint command);
     [DllImport("user32.dll")] private static extern int GetWindowLongW(nint window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(nint window, StringBuilder text, int max);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
@@ -74,8 +71,6 @@ internal static class WindowLayout
             Classify("ONENOTE", "Feedback Loop - OneNote") == (Slot.Right, 2) &&
             Classify("chrome", "Some other app").Slot == Slot.None &&
             Classify("notepad", "Progress").Slot == Slot.None &&
-            Stranded(new Rect { L = -1700, T = 1300, R = -870, B = 1900 }, [three[1]]) &&
-            !Stranded(new Rect { L = -8, T = -8, R = 1528, B = 917 }, [three[1]]) &&
             Roles(three) is [{ L: -1920 }, { L: 0 }, { L: 3840 }] &&
             Roles(three[..2]) is null &&
             Roles([three[0], three[2], new Rect { L = 7000, R = 8000 }]) is null;
@@ -83,10 +78,9 @@ internal static class WindowLayout
 
     public static void Arrange()
     {
-        var current = WaitForMonitors();
-        if (Roles(current) is not { } monitors)
+        if (WaitForMonitors() is not { } monitors)
         {
-            Log($"skipped, {current.Count} monitors, brought back {GatherStranded(current)} stranded windows");
+            Log("skipped, need three monitors");
             return;
         }
         // The RDP client may still be moving windows around when the session reconnects, so go over them twice.
@@ -106,29 +100,8 @@ internal static class WindowLayout
         }
     }
 
-    // A window that is on none of the monitors cannot be reached.
-    internal static bool Stranded(Rect window, IReadOnlyList<Rect> monitors) =>
-        !monitors.Any(m => window.L < m.R && window.R > m.L && window.T < m.B && window.B > m.T);
-
-    // With fewer monitors than the layout needs, at least bring windows that are off every monitor back
-    // onto the first one. Minimized windows stay in the taskbar, owned windows and small ones are left alone.
-    private static int GatherStranded(List<Rect> monitors)
-    {
-        var moved = 0;
-        if (monitors.Count == 0) return moved;
-        foreach (var (window, _, _) in Windows())
-        {
-            if (IsIconic(window) || GetWindow(window, 4) != 0 || !GetWindowRect(window, out var rect)) continue;
-            if (rect.R - rect.L < 200 || rect.B - rect.T < 200 || !Stranded(rect, monitors)) continue;
-            ShowWindow(window, 9); // a window maximized on a monitor that is gone would otherwise stay put
-            Place(window, monitors[0]);
-            moved++;
-        }
-        return moved;
-    }
-
-    // Waits for the RDP client's monitors to stop changing, then returns them.
-    private static List<Rect> WaitForMonitors()
+    // Waits for the RDP client's monitors to stop changing, then returns them as left, main and right.
+    private static Rect[] WaitForMonitors()
     {
         var last = "";
         var stable = 0;
@@ -138,10 +111,10 @@ internal static class WindowLayout
             var key = string.Join(';', now.Select(m => $"{m.L},{m.T},{m.R},{m.B}"));
             stable = key == last ? stable + 1 : 0;
             last = key;
-            if (stable >= 3) return now;
+            if (stable >= 3) return Roles(now);
             Thread.Sleep(1000);
         }
-        return Monitors();
+        return null;
     }
 
     private static List<Rect> Monitors()
