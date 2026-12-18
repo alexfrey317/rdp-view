@@ -228,25 +228,15 @@ internal sealed class BridgeSession : IDisposable
                 try { process.Kill(entireProcessTree: true); }
                 catch (InvalidOperationException) { }
             });
-            var writer = process.StandardInput.BaseStream;
-            var reader = process.StandardOutput.BaseStream;
-            var header = new byte[4];
-            await foreach (var command in input.ReadAllAsync(token))
-            {
-                using var json = System.Text.Json.JsonDocument.Parse(command);
-                var frame = json.RootElement.GetProperty("type").GetString() == "frame";
-                if (frame && _firstImage) TraceMobile("first frame requested");
-                await writer.WriteAsync(command, token);
-                await writer.WriteAsync(new byte[] { 10 }, token);
-                await writer.FlushAsync(token);
-                if (!frame) continue;
-                await reader.ReadExactlyAsync(header, token);
-                int length = BinaryPrimitives.ReadInt32BigEndian(header);
-                if (length is < 1 or > 2097152) throw new InvalidDataException();
-                var pixels = new byte[length];
-                await reader.ReadExactlyAsync(pixels, token);
-                SendFrame(FrameType.Data, 0, pixels);
-            }
+            // A frame may wait for the next browser paint. Keep forwarding input meanwhile.
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var send = WriteInputAsync(input, process.StandardInput.BaseStream, stop.Token);
+            var receive = ReadImagesAsync(process.StandardOutput.BaseStream, stop.Token);
+            await Task.WhenAny(send, receive);
+            stop.Cancel();
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            await Task.WhenAll(send, receive);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -261,6 +251,30 @@ internal sealed class BridgeSession : IDisposable
             _mobile?.Writer.TryComplete();
             try { process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) { }
+        }
+    }
+
+    private async Task WriteInputAsync(ChannelReader<byte[]> input, Stream writer, CancellationToken token)
+    {
+        await foreach (var command in input.ReadAllAsync(token))
+        {
+            await writer.WriteAsync(command, token);
+            await writer.WriteAsync(new byte[] { 10 }, token);
+            await writer.FlushAsync(token);
+        }
+    }
+
+    private async Task ReadImagesAsync(Stream reader, CancellationToken token)
+    {
+        var header = new byte[4];
+        while (!token.IsCancellationRequested)
+        {
+            await reader.ReadExactlyAsync(header, token);
+            int length = BinaryPrimitives.ReadInt32BigEndian(header);
+            if (length is < 1 or > 2097152) throw new InvalidDataException();
+            var pixels = new byte[length];
+            await reader.ReadExactlyAsync(pixels, token);
+            SendFrame(FrameType.Data, 0, pixels);
         }
     }
 

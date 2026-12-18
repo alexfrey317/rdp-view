@@ -31,47 +31,121 @@ async function run() {
         });
         context.on('page', popup => popup.close().catch(() => {}));
         let loaded = false;
-        let previous;
-        let refreshAt = 0;
+        const cdp = await context.newCDPSession(page);
+        const onDeck = () => page.url().split('#')[0] === origin + '/';
+        let latest, previous, timer, sharp;
+        let movingUntil = 0;
+        let waiting = false, refreshAt = 0;
+        let writing = Promise.resolve();
+        function flush(heartbeat = false) {
+            writing = writing.then(() => sendLatest(heartbeat));
+            return writing;
+        }
+        // One pending request bounds the stream on slow links. Keep only the newest paint.
+        async function sendLatest(heartbeat) {
+            if (!waiting) return;
+            // Only an already-displayed image can be acknowledged without a JPEG.
+            if (!loaded || !onDeck() || (heartbeat && !latest)) {
+                waiting = false;
+                loaded = false;
+                clearTimeout(timer);
+                await reply(2);
+                return;
+            }
+            const moving = Date.now() < movingUntil;
+            if (!heartbeat && (!latest || (latest === previous && (moving || sharp) && Date.now() < refreshAt))) return;
+            waiting = false;
+            clearTimeout(timer);
+            try {
+                const editing = await page.evaluate(() => {
+                    const e = document.activeElement;
+                    return e.isContentEditable || e.matches('textarea,input:not([type=checkbox]):not([type=file])');
+                });
+                if (!onDeck() || !loaded) throw Error('Left Deck');
+                const image = latest;
+                let jpeg;
+                if (!moving && (!sharp || image !== previous)) {
+                    // High-resolution capture repaints the page. Ignore the intermediate scaled paints.
+                    await cdp.send('Page.stopScreencast');
+                    const still = await page.screenshot({type:'jpeg', quality:93, scale:'device', timeout:3000});
+                    await cdp.send('Page.startScreencast', {format:'jpeg', quality:72});
+                    if (!loaded || !onDeck()) throw Error('Left Deck');
+                    if (!sharp?.equals(still) || Date.now() >= refreshAt) jpeg = still;
+                    sharp = still;
+                } else if (image !== previous || Date.now() >= refreshAt) {
+                    if (image !== previous) sharp = undefined;
+                    jpeg = sharp || Buffer.from(image, 'base64');
+                }
+                if (jpeg && jpeg.length >= 2097152) throw Error('Frame too large');
+                await reply(editing ? 1 : 0, jpeg);
+                if (jpeg) refreshAt = Date.now() + 2000;
+                previous = image;
+            } catch {
+                loaded = false;
+                await reply(2);
+            }
+        }
+        cdp.on('Page.screencastFrame', ({data, sessionId}) => {
+            cdp.send('Page.screencastFrameAck', {sessionId}).catch(() => {});
+            if (!loaded || !onDeck()) return;
+            latest = data;
+            if (waiting) void flush();
+        });
+        async function startFrames() {
+            previous = latest = sharp = undefined;
+            movingUntil = 0;
+            await cdp.send('Page.startScreencast', {format:'jpeg', quality:72});
+        }
         for await (const line of input) {
             const event = JSON.parse(line);
             const size = page.viewportSize();
             const x = clamp(event.x, 0, size.width - 1);
             const y = clamp(event.y, 0, size.height - 1);
             try {
-                if (loaded && page.url().split('#')[0] !== origin + '/') loaded = false;
+                if (loaded && !onDeck()) loaded = false;
+                if (['scroll', 'text', 'backspace', 'tap'].includes(event.type))
+                    movingUntil = Date.now() + 220;
+                if (event.type === 'reload' || event.type === 'frame') {
+                    clearTimeout(timer);
+                    await writing;
+                }
                 switch (event.type) {
                     case 'frame': {
                         const width = Math.round(clamp(event.width, 240, 1400));
                         const height = Math.round(clamp(event.height, 120, 1600));
-                        if (width !== size.width || height !== size.height)
-                            await page.setViewportSize({width, height});
-                        if (!loaded) {
-                            const response = await page.goto(origin, {timeout: 6000});
-                            if (!response.ok() || !await page.locator('#app #deckbtn').count())
-                                throw Error('Deck unavailable');
-                            loaded = true;
-                            previous = undefined;
+                        const resized = width !== size.width || height !== size.height;
+                        if (!loaded || resized) {
+                            await cdp.send('Page.stopScreencast');
+                            if (resized) await page.setViewportSize({width, height});
+                            if (!loaded) {
+                                const response = await page.goto(origin, {timeout: 6000});
+                                if (!response.ok() || !await page.locator('#app #deckbtn').count())
+                                    throw Error('Deck unavailable');
+                                loaded = true;
+                            }
+                            await startFrames();
                         }
-                        const editing = await page.evaluate(() => {
-                            const e = document.activeElement;
-                            return e.isContentEditable || e.matches('textarea,input:not([type=checkbox]):not([type=file])');
-                        });
-                        const jpeg = await page.screenshot({type: 'jpeg', quality: 82, timeout: 3000});
-                        if (page.url().split('#')[0] !== origin + '/') throw Error('Left Deck');
-                        if (jpeg.length >= 2097152) throw Error('Frame too large');
-                        const unchanged = previous?.equals(jpeg) && Date.now() < refreshAt;
-                        await reply(editing ? 1 : 0, unchanged ? undefined : jpeg);
-                        if (!unchanged) refreshAt = Date.now() + 2000;
-                        previous = jpeg;
+                        waiting = true;
+                        clearTimeout(timer);
+                        const delay = !latest ? 2500 : sharp ? 400 : Math.max(1, movingUntil - Date.now() + 5);
+                        timer = setTimeout(() => void flush(true), delay);
+                        await flush();
                         break;
                     }
-                    case 'reload': loaded = false; break;
+                    case 'reload':
+                        loaded = false;
+                        if (waiting) {
+                            waiting = false;
+                            await reply(0);
+                        }
+                        break;
                     case 'tap': if (loaded) await page.touchscreen.tap(x, y); break;
                     case 'scroll':
                         if (loaded) {
-                            await page.mouse.move(x, y);
-                            await page.mouse.wheel(clamp(event.dx, -1600, 1600), clamp(event.dy, -1600, 1600));
+                            await cdp.send('Input.dispatchMouseEvent', {
+                                type: 'mouseWheel', x, y,
+                                deltaX: clamp(event.dx, -1600, 1600), deltaY: clamp(event.dy, -1600, 1600)
+                            });
                         }
                         break;
                     case 'text':
@@ -84,7 +158,11 @@ async function run() {
                 }
             } catch {
                 loaded = false;
-                if (event.type === 'frame') await reply(2);
+                if (event.type === 'frame' || waiting) {
+                    waiting = false;
+                    clearTimeout(timer);
+                    await reply(2);
+                }
             }
         }
     } finally {
