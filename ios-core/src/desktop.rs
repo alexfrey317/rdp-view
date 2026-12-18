@@ -1,8 +1,12 @@
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationFactory, ConnectionActivationState,
+};
 use ironrdp_pdu::input::{
     fast_path::{FastPathInputEvent as Event, KeyboardFlags as Key},
     mouse::{MousePdu, PointerFlags as Mouse},
 };
-use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, image::DecodedImage};
+use ironrdp_tokio::{Framed, FramedRead, FramedWrite, single_sequence_step};
 use std::sync::Mutex;
 use tokio::sync::{Notify, mpsc};
 
@@ -28,11 +32,49 @@ impl Desktop {
     }
 }
 
+pub async fn reactivate<S: FramedRead + FramedWrite>(
+    stream: &mut Framed<S>,
+    factory: &ConnectionActivationFactory,
+    stage: &mut ActiveStage,
+) -> Result<DecodedImage, String> {
+    let mut sequence = factory.create();
+    let mut buffer = ironrdp_core::WriteBuf::new();
+    loop {
+        single_sequence_step(stream, &mut sequence, &mut buffer)
+            .await
+            .map_err(|e| format!("reactivation: {e}"))?;
+        if let ConnectionActivationState::Finalized {
+            desktop_size,
+            share_id,
+            static_channel_chunk_size,
+            ..
+        } = sequence.connection_activation_state()
+        {
+            if !stage.reactivate(
+                factory.io_channel_id(),
+                factory.user_channel_id(),
+                share_id,
+                false,
+                false,
+                static_channel_chunk_size,
+            ) {
+                return Err("invalid reactivation channel size".into());
+            }
+            return Ok(DecodedImage::new(
+                ironrdp_graphics::image_processing::PixelFormat::RgbA32,
+                desktop_size.width,
+                desktop_size.height,
+            ));
+        }
+    }
+}
+
 fn current() -> Option<std::sync::Arc<crate::session::SessionHandle>> {
     crate::CURRENT.lock().ok()?.clone()
 }
 
 /// Returns width and height packed into the high and low halves, or zero if unchanged.
+/// When capacity is too small, retry with width * height * 4 bytes to receive the frame.
 ///
 /// # Safety
 /// The caller must supply a writable buffer of at least capacity bytes.
@@ -43,17 +85,21 @@ pub unsafe extern "C" fn rdpview_frame(dst: *mut u8, capacity: usize) -> u32 {
         return 0;
     };
     desktop.request.notify_one();
-    let Some((w, h, pixels)) = desktop.frame.lock().ok().and_then(|mut f| f.take()) else {
+    let Ok(mut guard) = desktop.frame.lock() else {
         return 0;
     };
-    if dst.is_null()
-        || pixels.len() > capacity
-        || pixels.len() != usize::from(w) * usize::from(h) * 4
-    {
+    let Some((w, h, pixels)) = guard.as_ref() else {
+        return 0;
+    };
+    if pixels.len() != usize::from(*w) * usize::from(*h) * 4 {
         return 0;
     }
-    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len()) };
-    (u32::from(w) << 16) | u32::from(h)
+    let size = (u32::from(*w) << 16) | u32::from(*h);
+    if !dst.is_null() && capacity >= pixels.len() {
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len()) };
+        *guard = None;
+    }
+    size
 }
 
 fn send(events: Vec<Event>) -> bool {
@@ -109,8 +155,10 @@ pub extern "C" fn rdpview_key(code: u8, modifier: u8, extended: u8) {
     send(keystroke(code, modifier, extended != 0));
 }
 
+/// # Safety
+/// The input must be null or point to a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub extern "C" fn rdpview_text(text: *const std::os::raw::c_char) -> u8 {
+pub unsafe extern "C" fn rdpview_text(text: *const std::os::raw::c_char) -> u8 {
     let text = crate::cstr_to_string(text);
     if text.len() > 4096 {
         return 0;
@@ -142,14 +190,22 @@ mod tests {
         );
         handle.desktop.as_ref().unwrap().snapshot(&image);
         *crate::CURRENT.lock().unwrap() = Some(handle);
+        assert_eq!(
+            unsafe { rdpview_frame(std::ptr::null_mut(), 0) },
+            (800 << 16) | 1100
+        );
         let mut buffer = vec![0u8; 800 * 1100 * 4];
         let mut read = || unsafe { rdpview_frame(buffer.as_mut_ptr(), buffer.len()) };
         assert_eq!(read(), (800 << 16) | 1100);
         assert_eq!(read(), 0);
-        assert_eq!(rdpview_text(c"Ø".as_ptr()), 1);
+        assert_eq!(unsafe { rdpview_text(c"Ø".as_ptr()) }, 1);
         assert!(
             matches!(events.try_recv().unwrap().as_slice(), [Event::UnicodeKeyboardEvent(_,216), Event::UnicodeKeyboardEvent(k,216)] if *k==Key::RELEASE)
         );
+        let long = std::ffi::CString::new("a".repeat(4096)).unwrap();
+        assert_eq!(unsafe { rdpview_text(long.as_ptr()) }, 1);
+        let encoded = ironrdp_session::encode_fastpath_input(&events.try_recv().unwrap()).unwrap();
+        assert!(encoded.len() > 1);
         crate::rdpview_stop();
         assert_eq!(read(), 0);
     }

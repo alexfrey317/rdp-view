@@ -1,10 +1,8 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironrdp_connector::{
-    ClientConnector, Config, Credentials, DesktopSize, ServerName,
-};
+use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize, ServerName};
 use ironrdp_dvc::{DrdynvcClient, DvcMessage, encode_dvc_messages};
 use ironrdp_pdu::gcc::{self, KeyboardType};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -18,9 +16,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::desktop::Desktop;
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use crate::dvc::{DvcEvent, RawDvcBytes, RdpViewDvc};
 use crate::framing::{Frame, FrameType};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
 #[derive(Clone)]
 pub struct ConnectParams {
@@ -37,9 +35,8 @@ pub struct SessionHandle {
     pub desktop: Option<Desktop>,
     local_port: AtomicU16,
     status: Mutex<String>,
-    stop_flag: AtomicBool,
+    stopped: tokio::sync::Notify,
     target_port: AtomicU16,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl SessionHandle {
@@ -48,9 +45,8 @@ impl SessionHandle {
             desktop,
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
-            stop_flag: AtomicBool::new(false),
+            stopped: tokio::sync::Notify::new(),
             target_port: AtomicU16::new(initial_target_port),
-            stop_tx: Mutex::new(None),
         })
     }
 
@@ -73,12 +69,7 @@ impl SessionHandle {
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.stop_tx.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
-        }
+        self.stopped.notify_one();
     }
 }
 
@@ -119,7 +110,12 @@ fn build_config(params: &ConnectParams) -> Config {
         },
         domain: params.domain.clone(),
         client_build: 0,
-        client_name: if params.desktop { "rdpview-deck" } else { "rdpview-ios" }.to_string(),
+        client_name: if params.desktop {
+            "rdpview-deck"
+        } else {
+            "rdpview-ios"
+        }
+        .to_string(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
@@ -152,13 +148,17 @@ fn build_config(params: &ConnectParams) -> Config {
     }
 }
 
-pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>, events: mpsc::Receiver<Vec<FastPathInputEvent>>) {
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
-    if let Ok(mut guard) = handle.stop_tx.lock() {
-        *guard = Some(stop_tx);
-    }
-
-    if let Err(e) = run_session_inner(params, handle.clone(), events, &mut stop_rx).await {
+pub async fn run_session(
+    params: ConnectParams,
+    handle: Arc<SessionHandle>,
+    events: mpsc::Receiver<Vec<FastPathInputEvent>>,
+) {
+    let result = tokio::select! {
+        biased;
+        _ = handle.stopped.notified() => Ok(()),
+        outcome = run_session_inner(params, handle.clone(), events) => outcome,
+    };
+    if let Err(e) = result {
         handle.set_status(format!("error: {e}"));
     } else {
         handle.set_status("disconnected");
@@ -169,13 +169,17 @@ async fn run_session_inner(
     params: ConnectParams,
     handle: Arc<SessionHandle>,
     mut events: mpsc::Receiver<Vec<FastPathInputEvent>>,
-    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let listener = if params.desktop {
         None
     } else {
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("loopback bind: {e}"))?;
-        let port = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?.port();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("loopback bind: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
         handle.local_port.store(port, Ordering::SeqCst);
         Some(listener)
     };
@@ -254,7 +258,6 @@ async fn run_session_inner(
         let mut dirty = false;
         loop {
             let outputs = tokio::select! {
-                _ = &mut *stop_rx => return Ok(()),
                 _ = desktop.request.notified(), if dirty => {
                     desktop.snapshot(&image);
                     dirty = false;
@@ -268,9 +271,22 @@ async fn run_session_inner(
             }.map_err(|e| format!("desktop: {e}"))?;
             for output in outputs {
                 match output {
-                    ActiveStageOutput::ResponseFrame(frame) => tls_framed.write_all(&frame).await
-                        .map_err(|e| format!("desktop write: {e}"))?,
+                    ActiveStageOutput::ResponseFrame(frame) => {
+                        tls_framed
+                            .write_all(&frame)
+                            .await
+                            .map_err(|e| format!("desktop write: {e}"))?
+                    }
                     ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                    ActiveStageOutput::DeactivateAll => {
+                        image = crate::desktop::reactivate(
+                            &mut tls_framed,
+                            &conn_result.activation_factory,
+                            &mut active_stage,
+                        )
+                        .await?;
+                        dirty = true;
+                    }
                     ActiveStageOutput::Terminate(_) => return Ok(()),
                     _ => {}
                 }
@@ -288,9 +304,6 @@ async fn run_session_inner(
 
     loop {
         tokio::select! {
-            _ = &mut *stop_rx => {
-                break;
-            }
             accepted = listener.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
                     let _ = sock.set_nodelay(true);
@@ -359,11 +372,10 @@ async fn run_session_inner(
                     DvcEvent::Frame(frame) => {
                         match frame.kind {
                             FrameType::Data => {
-                                if let Ok(map) = streams.lock() {
-                                    if let Some(tx) = map.get(&frame.stream_id) {
+                                if let Ok(map) = streams.lock()
+                                    && let Some(tx) = map.get(&frame.stream_id) {
                                         let _ = tx.send(frame.payload);
                                     }
-                                }
                             }
                             FrameType::Close => {
                                 if let Ok(mut map) = streams.lock() {
@@ -411,6 +423,4 @@ async fn run_session_inner(
             }
         }
     }
-
-    Ok(())
 }

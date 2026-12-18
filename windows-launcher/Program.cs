@@ -44,28 +44,43 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint window);
 
+    private delegate bool WindowVisitor(nint window, nint context);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(WindowVisitor visit, nint context);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(nint window, System.Text.StringBuilder name, int size);
+
+    private static nint FindTerminal()
+    {
+        // Windows Terminal can host more than one top-level window in one process.
+        var windows = new List<nint>();
+        var name = new System.Text.StringBuilder(256);
+        bool complete = EnumWindows((window, _) =>
+        {
+            if (IsWindowVisible(window) && GetClassName(window, name, name.Capacity) > 0 &&
+                name.ToString() == "CASCADIA_HOSTING_WINDOW_CLASS")
+                windows.Add(window);
+            return true;
+        }, 0);
+        return complete && windows.Count == 1 ? windows[0] : 0;
+    }
+
     private static void FocusTerminal()
     {
-        using var current = Process.GetCurrentProcess();
-        var terminals = Process.GetProcessesByName("WindowsTerminal", ".");
-        try
-        {
-            var windows = terminals.Where(p => p.SessionId == current.SessionId && p.MainWindowHandle != 0).ToArray();
-            var named = windows.Where(p => p.MainWindowTitle.Contains("Deck", StringComparison.OrdinalIgnoreCase)).ToArray();
-            var candidates = named.Length > 0 ? named : windows;
-            if (candidates.Length != 1 || !IsAppSession(Deck)) return;
-            var window = candidates[0].MainWindowHandle;
-            ShowWindowAsync(window, 3); // SW_MAXIMIZE
-            SetForegroundWindow(window);
-        }
-        finally
-        {
-            foreach (var process in terminals) process.Dispose();
-        }
+        var window = FindTerminal();
+        if (window == 0 || !IsAppSession(Deck)) return;
+        ShowWindowAsync(window, 3); // SW_MAXIMIZE
+        SetForegroundWindow(window);
     }
 
     private static int Main(string[] args)
     {
+        if (args.Contains("--check-terminal")) return FindTerminal() == 0 ? 1 : 0;
         if (args.Contains("--self-test"))
             return IsClient("RDPVIEW-IOS", Progress) && IsClient("RDPVIEW-DECK", Deck) &&
                 !IsClient("desktop", Deck) && !IsClient("rdpview-ios2", Progress) &&

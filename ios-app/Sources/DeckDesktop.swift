@@ -3,11 +3,15 @@ import SwiftUI
 struct DeckDesktop: View {
     @State private var draft = ""
     @State private var frame: UIImage?
+    @State private var oversized = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         VStack(spacing: 0) {
-            if let frame {
+            if oversized {
+                Text("Desktop too large. Disconnect and reconnect at a smaller resolution.")
+                    .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let frame {
                 RemoteScreen(frame: frame)
             } else {
                 ProgressView("Waiting for the Windows desktop…")
@@ -45,12 +49,22 @@ struct DeckDesktop: View {
         }
         .task(id: phase) {
             guard phase == .active else { return }
-            var pixels = [UInt8](repeating: 0, count: 1600 * 1600 * 4)
+            var pixels = [UInt8](repeating: 0, count: 800 * 1100 * 4)
             while !Task.isCancelled {
                 let size = pixels.withUnsafeMutableBufferPointer { rdpview_frame($0.baseAddress, $0.count) }
                 let width = Int(size >> 16), height = Int(size & 0xffff)
+                let bytes = width * height * 4
+                if bytes > 4096 * 2160 * 4 {
+                    frame = nil
+                    oversized = true
+                    return
+                }
+                if bytes > pixels.count {
+                    pixels = [UInt8](repeating: 0, count: bytes)
+                    continue
+                }
                 if size != 0,
-                   let source = CGDataProvider(data: Data(pixels.prefix(width * height * 4)) as CFData),
+                   let source = CGDataProvider(data: Data(pixels.prefix(bytes)) as CFData),
                    let image = CGImage(width: width, height: height, bitsPerComponent: 8,
                                        bitsPerPixel: 32, bytesPerRow: width * 4,
                                        space: CGColorSpaceCreateDeviceRGB(),

@@ -25,11 +25,15 @@ fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
 }
 
+/// # Safety
+/// String parameters must be null or point to valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
-pub extern "C" fn rdpview_start(
+pub unsafe extern "C" fn rdpview_start(
     host: *const c_char,
     port: u16,
     username: *const c_char,
@@ -54,12 +58,23 @@ pub extern "C" fn rdpview_start(
         port: if port == 0 { 3389 } else { port },
         username,
         password,
-        domain: if domain_str.is_empty() { None } else { Some(domain_str) },
-        remote_target_port: if remote_target_port == 0 { 3190 } else { remote_target_port },
+        domain: if domain_str.is_empty() {
+            None
+        } else {
+            Some(domain_str)
+        },
+        remote_target_port: if remote_target_port == 0 {
+            3190
+        } else {
+            remote_target_port
+        },
     };
 
     let (input, events) = tokio::sync::mpsc::channel(64);
-    let handle = SessionHandle::new(params.remote_target_port, params.desktop.then(|| desktop::Desktop::new(input)));
+    let handle = SessionHandle::new(
+        params.remote_target_port,
+        params.desktop.then(|| desktop::Desktop::new(input)),
+    );
     if let Ok(mut guard) = CURRENT.lock() {
         *guard = Some(handle.clone());
     }
@@ -70,19 +85,19 @@ pub extern "C" fn rdpview_start(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rdpview_set_target_port(remote_target_port: u16) {
-    if let Ok(guard) = CURRENT.lock() {
-        if let Some(h) = guard.as_ref() {
-            h.set_target_port(remote_target_port);
-        }
+    if let Ok(guard) = CURRENT.lock()
+        && let Some(h) = guard.as_ref()
+    {
+        h.set_target_port(remote_target_port);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rdpview_local_port() -> u16 {
-    if let Ok(guard) = CURRENT.lock() {
-        if let Some(h) = guard.as_ref() {
-            return h.local_port();
-        }
+    if let Ok(guard) = CURRENT.lock()
+        && let Some(h) = guard.as_ref()
+    {
+        return h.local_port();
     }
     0
 }
@@ -97,8 +112,10 @@ pub extern "C" fn rdpview_status() -> *mut c_char {
     CString::new(status).unwrap_or_default().into_raw()
 }
 
+/// # Safety
+/// Pass null or an unfreed pointer returned by rdpview_status.
 #[unsafe(no_mangle)]
-pub extern "C" fn rdpview_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn rdpview_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let _ = CString::from_raw(ptr);
@@ -108,9 +125,9 @@ pub extern "C" fn rdpview_free_string(ptr: *mut c_char) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rdpview_stop() {
-    if let Ok(mut guard) = CURRENT.lock() {
-        if let Some(h) = guard.take() {
-            h.stop();
-        }
+    if let Ok(mut guard) = CURRENT.lock()
+        && let Some(h) = guard.take()
+    {
+        h.stop();
     }
 }
