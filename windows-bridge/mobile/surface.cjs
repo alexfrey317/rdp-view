@@ -4,10 +4,12 @@ module.exports = async function surface({action, fresh}) {
     if (typeof ui === 'undefined' || !document.getElementById('app')) throw Error('Deck unavailable');
     fresh = fresh || !window.deckDisplay;
     if (fresh) {
+        window.deckDisplay?.observer?.disconnect();
         const display = window.deckDisplay = {
             ids: new WeakMap(), nodes: new Map(), serial: 0, dirty: true
         };
-        new MutationObserver(() => display.dirty = true).observe(document.documentElement, {
+        display.observer = new MutationObserver(() => display.dirty = true);
+        display.observer.observe(document.documentElement, {
             subtree:true, attributes:true, characterData:true, childList:true
         });
     }
