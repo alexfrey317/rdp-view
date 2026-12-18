@@ -38,7 +38,6 @@ pub unsafe extern "C" fn rdpview_start(
     username: *const c_char,
     password: *const c_char,
     domain: *const c_char,
-    remote_target_port: u16,
 ) -> i32 {
     rdpview_stop();
 
@@ -59,11 +58,6 @@ pub unsafe extern "C" fn rdpview_start(
             None
         } else {
             Some(domain_str)
-        },
-        remote_target_port: if remote_target_port == 0 {
-            3190
-        } else {
-            remote_target_port
         },
     };
 

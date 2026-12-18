@@ -29,8 +29,9 @@ internal static class Program
         finally { WTSFreeMemory(data); }
     }
 
-    private const string Progress = "rdpview-ios";
-    private const string Deck = "rdpview-mobile";
+    private const string Phone = "rdpview-ios";
+    // The IPA from before Deck and Progress shared one connection used this name for Deck.
+    private const string OldDeck = "rdpview-mobile";
 
     private static bool IsClient(string name, string expected) =>
         string.Equals(name, expected, StringComparison.OrdinalIgnoreCase);
@@ -38,21 +39,22 @@ internal static class Program
     private static bool IsAppSession(string client) =>
         Matches(Info.ConnectState) && Matches(Info.ClientProtocolType) && Matches(Info.ClientName, client);
 
+    private static bool IsPhoneSession() => IsAppSession(Phone) || IsAppSession(OldDeck);
+
     private static int Main(string[] args)
     {
         if (args.Contains("--self-test"))
-            return IsClient("RDPVIEW-IOS", Progress) && IsClient("RDPVIEW-MOBILE", Deck) &&
-                !IsClient("desktop", Deck) && !IsClient("rdpview-ios2", Progress) &&
-                !IsClient(Progress, Deck) && !IsClient(Deck, Progress) && !IsClient(null, Deck) ? 0 : 1;
+            return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldDeck) &&
+                !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
+                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) ? 0 : 1;
 
-        string client = IsAppSession(Deck) ? Deck : Progress;
-        if (!IsAppSession(client)) return 0;
+        if (!IsPhoneSession()) return 0;
 
         using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
-            client == Deck ? "--ports=3191" : "--ports=3190");
+            "--ports=3190,3191");
         while (!bridge.WaitForExit(1000))
         {
-            if (IsAppSession(client)) continue;
+            if (IsPhoneSession()) continue;
             bridge.Kill(entireProcessTree: true);
             bridge.WaitForExit();
             return 0;

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize, ServerName};
@@ -25,10 +25,12 @@ pub struct ConnectParams {
     pub username: String,
     pub password: String,
     pub domain: Option<String>,
-    pub remote_target_port: u16,
 }
 
-pub const DECK: u16 = 3191;
+const DECK: u16 = 3191;
+const PROGRESS: u16 = 3190;
+
+type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 
 pub struct SessionHandle {
     local_port: AtomicU16,
@@ -101,12 +103,7 @@ fn build_config(params: &ConnectParams) -> Config {
         },
         domain: params.domain.clone(),
         client_build: 0,
-        client_name: if params.remote_target_port == DECK {
-            "rdpview-mobile"
-        } else {
-            "rdpview-ios"
-        }
-        .to_string(),
+        client_name: "rdpview-ios".to_string(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
@@ -139,6 +136,79 @@ fn build_config(params: &ConnectParams) -> Config {
     }
 }
 
+// A session that was just stopped may still be releasing the port.
+async fn bind(port: u16) -> Result<TcpListener, String> {
+    let mut tries = 0;
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(_) if tries < 40 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(format!("loopback bind: {e}")),
+        }
+    }
+}
+
+fn open_stream(
+    sock: TcpStream,
+    target_port: u16,
+    sid: u32,
+    streams: &Streams,
+    out_frame_tx: &mpsc::UnboundedSender<Frame>,
+) {
+    let _ = sock.set_nodelay(true);
+    let (to_sock_tx, mut to_sock_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    if let Ok(mut map) = streams.lock() {
+        map.insert(sid, to_sock_tx);
+    }
+    let _ = out_frame_tx.send(Frame {
+        kind: FrameType::Open,
+        stream_id: sid,
+        payload: target_port.to_string().into_bytes(),
+    });
+    let out_tx = out_frame_tx.clone();
+    let streams_ref = streams.clone();
+    tokio::spawn(async move {
+        let (mut r, mut w) = sock.into_split();
+        let writer = tokio::spawn(async move {
+            while let Some(chunk) = to_sock_rx.recv().await {
+                if w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut buf = [0u8; 16384];
+        loop {
+            match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx
+                        .send(Frame {
+                            kind: FrameType::Data,
+                            stream_id: sid,
+                            payload: buf[..n].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = out_tx.send(Frame {
+            kind: FrameType::Close,
+            stream_id: sid,
+            payload: Vec::new(),
+        });
+        if let Ok(mut map) = streams_ref.lock() {
+            map.remove(&sid);
+        }
+        writer.abort();
+    });
+}
+
 pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
     let result = tokio::select! {
         biased;
@@ -152,29 +222,18 @@ pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
     }
 }
 
-async fn run_session_inner(params: ConnectParams, handle: Arc<SessionHandle>) -> Result<(), String> {
-    let listener = {
-        // Deck only answers requests whose Host is its own port, so mirror that port here.
-        let local = if params.remote_target_port == DECK { DECK } else { 0 };
-        let mut tries = 0;
-        let listener = loop {
-            match TcpListener::bind(("127.0.0.1", local)).await {
-                Ok(listener) => break listener,
-                // A session that was just stopped may still be releasing the port.
-                Err(_) if tries < 40 => {
-                    tries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(e) => return Err(format!("loopback bind: {e}")),
-            }
-        };
-        let port = listener
-            .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?
-            .port();
-        handle.local_port.store(port, Ordering::SeqCst);
-        listener
-    };
+async fn run_session_inner(
+    params: ConnectParams,
+    handle: Arc<SessionHandle>,
+) -> Result<(), String> {
+    // Deck only answers requests whose Host is its own port, so mirror that port here.
+    let deck = bind(DECK).await?;
+    let progress = bind(0).await?;
+    let port = progress
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+    handle.local_port.store(port, Ordering::SeqCst);
 
     handle.set_status("connecting tcp");
     let tcp = TcpStream::connect((params.host.as_str(), params.port))
@@ -246,63 +305,22 @@ async fn run_session_inner(params: ConnectParams, handle: Arc<SessionHandle>) ->
     handle.set_status("waiting for windows bridge");
 
     let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
-    let streams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let next_stream_id = Arc::new(AtomicU32::new(1));
+    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
+    let mut next_stream_id = 1u32;
     let mut dvc_channel_id: Option<u32> = None;
 
     loop {
         tokio::select! {
-            accepted = listener.accept(), if dvc_channel_id.is_some() => {
+            accepted = deck.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
-                    let _ = sock.set_nodelay(true);
-                    let sid = next_stream_id.fetch_add(1, Ordering::SeqCst);
-                    let (to_sock_tx, mut to_sock_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                    if let Ok(mut map) = streams.lock() {
-                        map.insert(sid, to_sock_tx);
-                    }
-                    let target_port = params.remote_target_port;
-                    let _ = out_frame_tx.send(Frame {
-                        kind: FrameType::Open,
-                        stream_id: sid,
-                        payload: target_port.to_string().into_bytes(),
-                    });
-                    let out_tx = out_frame_tx.clone();
-                    let streams_ref = streams.clone();
-                    tokio::spawn(async move {
-                        let (mut r, mut w) = sock.into_split();
-                        let writer = tokio::spawn(async move {
-                            while let Some(chunk) = to_sock_rx.recv().await {
-                                if w.write_all(&chunk).await.is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                        let mut buf = [0u8; 16384];
-                        loop {
-                            match r.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if out_tx.send(Frame {
-                                        kind: FrameType::Data,
-                                        stream_id: sid,
-                                        payload: buf[..n].to_vec(),
-                                    }).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        let _ = out_tx.send(Frame {
-                            kind: FrameType::Close,
-                            stream_id: sid,
-                            payload: Vec::new(),
-                        });
-                        if let Ok(mut map) = streams_ref.lock() {
-                            map.remove(&sid);
-                        }
-                        writer.abort();
-                    });
+                    open_stream(sock, DECK, next_stream_id, &streams, &out_frame_tx);
+                    next_stream_id += 1;
+                }
+            }
+            accepted = progress.accept(), if dvc_channel_id.is_some() => {
+                if let Ok((sock, _)) = accepted {
+                    open_stream(sock, PROGRESS, next_stream_id, &streams, &out_frame_tx);
+                    next_stream_id += 1;
                 }
             }
             Some(ev) = dvc_event_rx.recv() => {

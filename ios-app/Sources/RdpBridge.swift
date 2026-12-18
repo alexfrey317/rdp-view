@@ -6,7 +6,6 @@ final class RdpBridge: ObservableObject {
     @Published var localPort: UInt16 = 0
     @Published var reloadToken = UUID()
 
-    private(set) var deck = false
     private var timer: Timer?
 
     var connectionError: String {
@@ -19,8 +18,7 @@ final class RdpBridge: ObservableObject {
         return localPort != 0 && (status == "ready" || status == "waiting for windows bridge")
     }
 
-    func connect(host: String, port: UInt16, domain: String, username: String, password: String, deck: Bool) {
-        self.deck = deck
+    func connect(host: String, port: UInt16, domain: String, username: String, password: String) {
         status = "connecting"
         localPort = 0
 
@@ -28,7 +26,7 @@ final class RdpBridge: ObservableObject {
             username.withCString { u in
                 password.withCString { p in
                     domain.withCString { d in
-                        rdpview_start(h, port, u, p, d, deck ? 3191 : 3190)
+                        rdpview_start(h, port, u, p, d)
                     }
                 }
             }

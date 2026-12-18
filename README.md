@@ -1,8 +1,8 @@
 # RDPView
 
-Choose Deck or Progress after connecting the iPhone to the VPN. Sign in to the Windows workstation from RDPView. Tap with two fingers for Reload or Disconnect.
+Connect the iPhone to the VPN and sign in to the Windows workstation from RDPView. One connection serves both Deck and Progress. Tap with two fingers to switch app, reload or disconnect.
 
-Both apps load in a WKWebView through the RDP virtual channel, which relays each connection to the app's own server on the workstation: Progress on port 3190 and Deck's local site on port 3191. The phone runs the real pages, so nothing here needs to change when either app does.
+Each app loads in its own WKWebView through the RDP virtual channel, which relays each connection to the app's own server on the workstation: Progress on port 3190 and Deck's local site on port 3191. The phone runs the real pages, so nothing here needs to change when either app does. Both pages stay loaded, so switching between them does not reconnect.
 
 Deck only answers requests addressed to `127.0.0.1:3191`, so RDPView listens on that same port on the iPhone. Push notifications are unavailable.
 
@@ -10,7 +10,7 @@ Deck only answers requests addressed to `127.0.0.1:3191`, so RDPView listens on 
 
 Publish both .NET projects into the same folder.
 
-Run `RdpViewLauncher.exe` in the signed-in user’s interactive session at logon and remote reconnect. It checks the active RDP session and client name before starting the bridge. The client name selects the one port the bridge may reach. Windows authenticates the user. The launcher exits for ordinary desktop clients.
+Run `RdpViewLauncher.exe` in the signed-in user’s interactive session at logon and remote reconnect. It checks the active RDP session and client name before starting the bridge. The bridge may reach only the two app ports. Windows authenticates the user. The launcher exits for ordinary desktop clients.
 
 Run both executables with `--self-test`.
 
@@ -22,4 +22,4 @@ When you need an installable build, commit and push to `main`, then run `./check
 
 The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.
 
-With a saved sign-in the app connects as soon as it opens, to the app chosen last. For one home screen icon per app, give RDPView two data containers in LiveContainer, sign in once in each (Deck in one, Progress in the other), and add each container's launch URL to the home screen through Shortcuts.
+With a saved sign-in the app connects as soon as it opens and shows the app used last. The links `rdpview://deck` and `rdpview://progress` pick the app. For one home screen icon per app, make two Shortcuts that open those links. Inside LiveContainer, wrap each link in the app's launch URL as `&open-url=` followed by the link in Base64 (`cmRwdmlldzovL2RlY2s=` for Deck, `cmRwdmlldzovL3Byb2dyZXNz` for Progress).

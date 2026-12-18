@@ -42,6 +42,10 @@ struct ContentView: View {
                 notice = "Couldn’t read Keychain. Sign in again."
             }
         }
+        // A home screen icon opens rdpview://deck or rdpview://progress.
+        .onOpenURL { url in
+            if url.host == "deck" || url.host == "progress" { deck = url.host == "deck" }
+        }
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { resume(active: $0 == .active) }
         .overlay {
@@ -95,17 +99,12 @@ struct ContentView: View {
                         Text(bridge.connectionError)
                             .font(.callout).foregroundStyle(.red)
                     }
-                    Picker("Connect to", selection: $deck) {
-                        Text("Deck").tag(true)
-                        Text("Progress").tag(false)
-                    }.pickerStyle(.segmented)
                     if !voiceOver {
-                        Text("Tap with two fingers for reload and disconnect.")
+                        Text("Tap with two fingers to switch app, reload or disconnect.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button(action: connect) {
-                        Text(deck ? "Connect to Deck" : "Connect to Progress")
-                            .font(.headline).frame(maxWidth: .infinity)
+                        Text("Connect").font(.headline).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(!login.valid)
                     if saved {
@@ -153,7 +152,7 @@ struct ContentView: View {
             }
         }
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
-                       username: login.username, password: login.password, deck: deck)
+                       username: login.username, password: login.password)
         if !saved { login.password = "" }
     }
 
@@ -163,16 +162,28 @@ struct ContentView: View {
             if voiceOver {
                 Button("Connection options") { options = true }.frame(minHeight: 44)
             }
-            if let url = URL(string: "http://127.0.0.1:\(bridge.localPort)/") {
-                WebAppView(url: url, name: bridge.deck ? "Deck" : "Progress",
-                           showOptions: { options = true }, disconnect: bridge.disconnect)
-                    .id(bridge.reloadToken)
+            // Both pages stay loaded so that switching is instant.
+            ZStack {
+                page("Deck", port: 3191, shown: deck)
+                page("Progress", port: bridge.localPort, shown: !deck)
             }
+            .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
+            Button(deck ? "Switch to Progress" : "Switch to Deck") { deck.toggle() }
             Button("Reload") { bridge.reloadToken = UUID() }
             Button("Disconnect", role: .destructive) { bridge.disconnect() }
         }
         .onDisappear { options = false }
+    }
+
+    @ViewBuilder
+    private func page(_ name: String, port: UInt16, shown: Bool) -> some View {
+        if let url = URL(string: "http://127.0.0.1:\(port)/") {
+            WebAppView(url: url, name: name, showOptions: { options = true }, disconnect: bridge.disconnect)
+                .opacity(shown ? 1 : 0)
+                .allowsHitTesting(shown)
+                .accessibilityHidden(!shown)
+        }
     }
 }
