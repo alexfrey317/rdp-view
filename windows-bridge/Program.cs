@@ -361,8 +361,13 @@ internal static class Program
         byte[] together = [.. Chunk(encoded, encoded.Length, 3), .. Chunk(data[..1600], data.Length, 1)];
         var chunks = new ChunkReader();
         var first = chunks.Read(together);
-        var second = chunks.Read(Chunk(data[1600..], data.Length, 2));
-        if (first.Count != 1 || !first[0].SequenceEqual(encoded) || second.Count != 1 || !second[0].SequenceEqual(data))
+        // The end of a split message, two whole messages and a truncated header in one read.
+        byte[] tail = [.. Chunk(data[1600..], data.Length, 2), .. Chunk(encoded, encoded.Length, 3),
+            .. Chunk(encoded, encoded.Length, 3), 1, 2, 3];
+        var second = chunks.Read(tail);
+        if (first.Count != 1 || !first[0].SequenceEqual(encoded) || second.Count != 3 ||
+            !second[0].SequenceEqual(data) || !second[1].SequenceEqual(encoded) || !second[2].SequenceEqual(encoded) ||
+            chunks.Read([1, 2, 3]).Count != 0)
         {
             Console.Error.WriteLine("self-test failed: channel chunks");
             return 1;
