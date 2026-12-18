@@ -18,13 +18,30 @@ internal static class WtsApi
     [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
     public static extern IntPtr WTSVirtualChannelOpenEx(uint sessionId, string virtualName, uint flags);
 
+    public const int WTSVirtualFileHandle = 1;
+    public const int ERROR_IO_PENDING = 997;
+
     [DllImport("wtsapi32.dll", SetLastError = true)]
-    public static extern bool WTSVirtualChannelRead(
-        IntPtr channelHandle,
-        uint timeOut,
-        byte[] buffer,
-        uint bufferSize,
-        out uint bytesRead);
+    public static extern bool WTSVirtualChannelQuery(IntPtr channelHandle, int infoClass, out IntPtr buffer, out uint bytes);
+
+    [DllImport("wtsapi32.dll")]
+    public static extern void WTSFreeMemory(IntPtr memory);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr source, IntPtr targetProcess,
+        out IntPtr target, uint access, bool inherit, uint options);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(IntPtr file, IntPtr buffer, uint size, IntPtr read, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetOverlappedResult(IntPtr file, IntPtr overlapped, out uint transferred, bool wait);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     public static extern bool WTSVirtualChannelWrite(
@@ -139,26 +156,60 @@ internal sealed class BridgeSession : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 
-    // ERROR_IO_INCOMPLETE (996) is a pending read.
-    internal static bool RetryRead(int error) => error is 995 or 996 or 1460;
-
+    // WTSVirtualChannelRead fails with ERROR_IO_INCOMPLETE as soon as another thread writes to the
+    // channel, and calling it again starts a second read into the same buffer. So read the channel's
+    // file handle directly, one overlapped read at a time. Writes keep using the channel handle.
     public void Run()
     {
-        var pduBuf = new byte[65536];
-
-        while (!_cts.IsCancellationRequested)
+        if (!WtsApi.WTSVirtualChannelQuery(_channel, WtsApi.WTSVirtualFileHandle, out var info, out _))
         {
-            if (!WtsApi.WTSVirtualChannelRead(_channel, 1000, pduBuf, (uint)pduBuf.Length, out var read))
+            Trace($"channel query error {Marshal.GetLastWin32Error()}");
+            return;
+        }
+        var self = WtsApi.GetCurrentProcess();
+        // The queried handle belongs to the channel. Read from a duplicate.
+        bool duplicated = WtsApi.DuplicateHandle(self, Marshal.ReadIntPtr(info), self, out var file, 0, false, 2);
+        WtsApi.WTSFreeMemory(info);
+        if (!duplicated)
+        {
+            Trace($"channel duplicate error {Marshal.GetLastWin32Error()}");
+            return;
+        }
+
+        const int Size = 65536;
+        using var done = new ManualResetEvent(false);
+        // The kernel writes here while the read is pending, so it must not move.
+        var buffer = Marshal.AllocHGlobal(Size);
+        var overlapped = Marshal.AllocHGlobal(Marshal.SizeOf<NativeOverlapped>());
+        try
+        {
+            var chunk = new byte[Size];
+            while (true)
             {
-                var err = Marshal.GetLastWin32Error();
-                if (RetryRead(err)) continue;
-                Trace($"channel read error {err}");
-                Console.WriteLine($"[bridge] channel closed (win32 err={err})");
-                break;
+                Marshal.StructureToPtr(
+                    new NativeOverlapped { EventHandle = done.SafeWaitHandle.DangerousGetHandle() }, overlapped, false);
+                bool started = WtsApi.ReadFile(file, buffer, Size, IntPtr.Zero, overlapped) ||
+                    Marshal.GetLastWin32Error() == WtsApi.ERROR_IO_PENDING;
+                if (!started || !WtsApi.GetOverlappedResult(file, overlapped, out var read, true))
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    Trace($"channel read error {err}");
+                    Console.WriteLine($"[bridge] channel closed (win32 err={err})");
+                    break;
+                }
+                Marshal.Copy(buffer, chunk, 0, (int)read);
+                // Small reads are stream opens and closes, which carry no page content.
+                Trace($"read {read} " + Convert.ToHexString(chunk, 0, (int)Math.Min(read, read <= 64 ? 64 : 17)));
+                var messages = _chunks.Read(chunk.AsSpan(0, (int)read));
+                if (messages.Count > 1) Trace($"one read held {messages.Count} messages");
+                foreach (var message in messages) HandleMessage(message);
             }
-            var messages = _chunks.Read(pduBuf.AsSpan(0, (int)read));
-            if (messages.Count > 1) Trace($"one read held {messages.Count} messages");
-            foreach (var message in messages) HandleMessage(message);
+        }
+        finally
+        {
+            WtsApi.CloseHandle(file);
+            Marshal.FreeHGlobal(overlapped);
+            Marshal.FreeHGlobal(buffer);
         }
     }
 
@@ -335,8 +386,6 @@ internal static class Program
 
     private static int RunSelfTest()
     {
-        // A pending read is retried. A disconnected pipe is terminal.
-        if (!BridgeSession.RetryRead(996) || BridgeSession.RetryRead(233)) return 1;
         var payload = Encoding.UTF8.GetBytes("3190");
         var encoded = Framing.Encode(FrameType.Open, 42, payload);
         if (!Framing.TryDecode(encoded, out var type, out var id, out var decoded))
