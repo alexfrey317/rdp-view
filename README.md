@@ -1,22 +1,18 @@
 # RDPView
 
-An iOS app and Windows Dynamic Virtual Channel (`WTSVirtualChannelOpenEx`) bridge that opens local web apps (such as Progress on `:3190`) inside a native `WKWebView` over a standard RDP (TCP 3389) Dynamic Virtual Channel (`rdpview`).
+Choose Deck or Progress after connecting the iPhone to the VPN. Sign in to the Windows workstation from RDPView. Tap with two fingers for Reload or Disconnect.
 
-## Components
+- Deck uses the workstation’s local mobile site at `http://127.0.0.1:3191/`. Headless Edge renders it at the phone’s viewport size. The RDP channel carries images and input. Deck mode opens no HTTP listener on the phone. It supports taps, scrolling and basic keyboard input. Browser features such as file pickers and notifications are unavailable.
+- Progress uses WKWebView and the existing RDP virtual channel to the local Progress server on port 3190.
 
-- `windows-bridge/` — C# .NET 9 user-mode bridge that attaches to the `rdpview` Dynamic Virtual Channel inside an active RDP session and forwards framed streams to allowlisted `127.0.0.1` ports (`3190`, `35826` by default).
-- `ios-core/` — Rust static library built on `ironrdp` (`ironrdp-connector`, `ironrdp-dvc`, `ironrdp-session`, `ironrdp-tokio`) that authenticates via NLA/TLS over TCP 3389, binds a local loopback port on iOS, and multiplexes `WKWebView` TCP streams over the `rdpview` DVC.
-- `ios-app/` — SwiftUI + `WKWebView` iOS app (XcodeGen project).
-- `.github/workflows/ios-ipa.yml` — Builds an unsigned `RDPView.ipa` on GitHub Actions `macos-latest` for sideloading with LiveContainer.
+## Windows
 
-## Running the Windows bridge
+Publish both .NET projects into the same folder. Install Node.js 22 or newer under Program Files and Microsoft Edge. Copy the contents of `windows-bridge/mobile` except `node_modules` into a `mobile` subfolder of the publish folder. Run `npm ci --ignore-scripts` there.
 
-```bat
-cd windows-bridge
-dotnet build -c Release
-dotnet bin\Release\net9.0-windows\RdpViewBridge.dll --ports=3190,35826
-```
+Run `RdpViewLauncher.exe` in the signed-in user’s interactive session at logon and remote reconnect. It checks the active RDP session and client name before starting the bridge. The client name selects a mode. Windows authenticates the user. The launcher exits for ordinary desktop clients.
 
-## Getting the iOS `.ipa`
+Run both executables with `--self-test`. With Deck running, `RdpViewBridge.exe --check-mobile` verifies that the installed renderer returns a Deck image. Run `node --test deck.test.cjs` in the mobile folder for the interaction tests.
 
-Push this repository to GitHub (`main`), open the **Actions -> Build iOS IPA** workflow run, download the `RDPView-ipa` artifact, and import `RDPView.ipa` into LiveContainer on iOS.
+## iPhone
+
+The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.

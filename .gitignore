@@ -8,3 +8,5 @@ ios-app/build/
 ios-app/Payload/
 RDPView.ipa
 .DS_Store
+
+windows-bridge/mobile/node_modules/

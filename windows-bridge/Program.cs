@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
@@ -87,8 +88,28 @@ internal sealed class BridgeSession : IDisposable
         _allowedPorts = allowedPorts;
     }
 
-    public void Run()
+    private Channel<byte[]>? _mobile;
+
+    private TaskCompletionSource<byte[]>? _testFrame;
+
+    private void StartMobile()
     {
+        _mobile = Channel.CreateBounded<byte[]>(128);
+        _ = RenderDeckAsync(_mobile.Reader, _cts.Token);
+    }
+
+    internal bool CheckMobile()
+    {
+        _testFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        StartMobile();
+        HandleMessage(Framing.Encode(FrameType.Data, 0, """{"type":"frame","width":390,"height":840}"""u8));
+        var data = _testFrame.Task.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+        return data.Length > 1000 && data[0] < 2 && data[1] == 0xff && data[2] == 0xd8;
+    }
+
+    public void Run(bool deck)
+    {
+        if (deck) StartMobile();
         var pduBuf = new byte[65536];
         using var msgBuf = new MemoryStream();
 
@@ -109,6 +130,7 @@ internal sealed class BridgeSession : IDisposable
             {
                 msgBuf.SetLength(0);
             }
+            if (deck && msgBuf.Length + read > 33000) break;
             msgBuf.Write(pduBuf, WtsApi.CHANNEL_PDU_HEADER_SIZE, (int)read - WtsApi.CHANNEL_PDU_HEADER_SIZE);
 
             if ((flags & WtsApi.CHANNEL_FLAG_LAST) != 0)
@@ -123,6 +145,17 @@ internal sealed class BridgeSession : IDisposable
     {
         if (!Framing.TryDecode(raw, out var type, out var streamId, out var payload))
         {
+            return;
+        }
+
+        if (_mobile != null)
+        {
+            if (type == FrameType.Data && streamId == 0 && !payload.Contains((byte)10) &&
+                !payload.Contains((byte)13))
+            {
+                try { _mobile.Writer.WriteAsync(payload.ToArray(), _cts.Token).AsTask().GetAwaiter().GetResult(); }
+                catch (ChannelClosedException) { _cts.Cancel(); }
+            }
             return;
         }
 
@@ -151,6 +184,57 @@ internal sealed class BridgeSession : IDisposable
                 if (_streams.TryGetValue(streamId, out var stream))
                     stream.Writer.TryComplete();
                 break;
+        }
+    }
+
+    private async Task RenderDeckAsync(ChannelReader<byte[]> input, CancellationToken token)
+    {
+        var node = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo(node, "deck.cjs")
+            {
+                WorkingDirectory = Path.Combine(AppContext.BaseDirectory, "mobile"),
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true,
+            }
+        };
+        try
+        {
+            process.Start();
+            using var registration = token.Register(() =>
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+            });
+            var writer = process.StandardInput.BaseStream;
+            var reader = process.StandardOutput.BaseStream;
+            var header = new byte[4];
+            await foreach (var command in input.ReadAllAsync(token))
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(command);
+                var frame = json.RootElement.GetProperty("type").GetString() == "frame";
+                await writer.WriteAsync(command, token);
+                await writer.WriteAsync(new byte[] { 10 }, token);
+                await writer.FlushAsync(token);
+                if (!frame) continue;
+                await reader.ReadExactlyAsync(header, token);
+                int length = BinaryPrimitives.ReadInt32BigEndian(header);
+                if (length is < 1 or > 2097152) throw new InvalidDataException();
+                var pixels = new byte[length];
+                await reader.ReadExactlyAsync(pixels, token);
+                SendFrame(FrameType.Data, 0, pixels);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!token.IsCancellationRequested) SendFrame(FrameType.Close, 0, []);
+        }
+        finally
+        {
+            _mobile?.Writer.TryComplete();
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
         }
     }
 
@@ -201,7 +285,11 @@ internal sealed class BridgeSession : IDisposable
 
     private void SendFrame(FrameType type, uint streamId, ReadOnlySpan<byte> payload)
     {
-        if (_channel == IntPtr.Zero) return; // Loopback self-test has no Windows channel.
+        if (_channel == IntPtr.Zero)
+        {
+            _testFrame?.TrySetResult(payload.ToArray());
+            return;
+        }
         var frame = Framing.Encode(type, streamId, payload);
         lock (_writeLock)
         {
@@ -232,6 +320,11 @@ internal static class Program
             return RunSelfTest();
         }
 
+        if (args.Contains("--check-mobile"))
+        {
+            using var session = new BridgeSession(IntPtr.Zero, []);
+            return session.CheckMobile() ? 0 : 1;
+        }
         var ports = ParseAllowedPorts(args);
         Console.WriteLine($"[bridge] waiting for RDP DVC '{ChannelName}' (allowed localhost ports: {string.Join(", ", ports)})");
 
@@ -250,7 +343,7 @@ internal static class Program
 
             Console.WriteLine($"[bridge] attached to DVC '{ChannelName}'");
             using var session = new BridgeSession(handle, ports);
-            session.Run();
+            session.Run(args.Contains("--deck-mobile"));
             Thread.Sleep(500);
         }
     }
@@ -274,7 +367,6 @@ internal static class Program
         if (set.Count == 0)
         {
             set.Add(3190); // Progress default
-            set.Add(35826); // Deck default
         }
         return set;
     }
