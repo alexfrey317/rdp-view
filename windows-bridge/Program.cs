@@ -123,6 +123,9 @@ internal sealed class BridgeSession : IDisposable
         return data.Length > 1000 && data[0] < 2 && data[1] == 0xff && data[2] == 0xd8;
     }
 
+    // ERROR_IO_INCOMPLETE (996) is a pending read, including during Edge startup.
+    internal static bool RetryRead(int error) => error is 995 or 996 or 1460;
+
     public void Run(bool deck)
     {
         if (deck) StartMobile();
@@ -134,7 +137,7 @@ internal sealed class BridgeSession : IDisposable
             if (!WtsApi.WTSVirtualChannelRead(_channel, 1000, pduBuf, (uint)pduBuf.Length, out var read))
             {
                 var err = Marshal.GetLastWin32Error();
-                if (err == 995 || err == 1460) continue; // ERROR_OPERATION_ABORTED / ERROR_TIMEOUT
+                if (RetryRead(err)) continue;
                 TraceMobile($"channel read error {err}");
                 Console.WriteLine($"[bridge] channel closed (win32 err={err})");
                 break;
@@ -402,6 +405,8 @@ internal static class Program
 
     private static int RunSelfTest()
     {
+        // The first Deck render can outlast the read timeout. A disconnected pipe is terminal.
+        if (!BridgeSession.RetryRead(996) || BridgeSession.RetryRead(233)) return 1;
         var payload = Encoding.UTF8.GetBytes("3190");
         var encoded = Framing.Encode(FrameType.Open, 42, payload);
         if (!Framing.TryDecode(encoded, out var type, out var id, out var decoded))
