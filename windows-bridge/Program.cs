@@ -372,6 +372,16 @@ internal static class Program
             Console.Error.WriteLine("self-test failed: channel chunks");
             return 1;
         }
+        // A three-chunk message whose chunks are each followed by another header in the same read.
+        var large = Framing.Encode(FrameType.Data, 44, Enumerable.Range(0, 4000).Select(i => (byte)i).ToArray());
+        byte[] whole = [.. Chunk(large[..1600], large.Length, 1), .. Chunk(large[1600..3200], large.Length, 0),
+            .. Chunk(large[3200..], large.Length, 2), .. Chunk(encoded, encoded.Length, 3)];
+        var third = chunks.Read(whole);
+        if (third.Count != 2 || !third[0].SequenceEqual(large) || !third[1].SequenceEqual(encoded))
+        {
+            Console.Error.WriteLine("self-test failed: channel chunks");
+            return 1;
+        }
         using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
         listener.Start();
         int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
