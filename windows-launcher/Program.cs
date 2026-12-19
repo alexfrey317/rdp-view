@@ -1,3 +1,4 @@
+using RdpViewBridge;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -11,6 +12,18 @@ internal static class Program
 
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(nint buffer);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern bool WTSWaitSystemEvent(nint server, uint mask, out uint flags);
+
+    private static readonly AutoResetEvent Changed = new(false);
+
+    private static void WatchSessions()
+    {
+        const uint connect = 0x08, disconnect = 0x10, stateChange = 0x80;
+        while (WTSWaitSystemEvent(0, connect | disconnect | stateChange, out _))
+            Changed.Set();
+    }
 
     private static bool Matches(Info field, string expectedClient = "")
     {
@@ -48,25 +61,22 @@ internal static class Program
                 !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
                 !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) ? 0 : 1;
 
-        var start = Stopwatch.GetTimestamp();
-        if (!IsPhoneSession()) return 0;
-        try
+        using var instance = new Mutex(true, @"Local\RDPViewLauncher", out var first);
+        if (!first) return 0;
+        bool watch = args.Contains("--watch");
+        if (watch) new Thread(WatchSessions) { IsBackground = true }.Start();
+        do
         {
-            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "bridge.log"),
-                $"{DateTime.Now:HH:mm:ss.fff} launcher qualified in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms\n");
+            var start = Stopwatch.GetTimestamp();
+            if (IsPhoneSession())
+            {
+                Bridge.TraceQualification(Stopwatch.GetElapsedTime(start));
+                Bridge.Serve([3190, 3191], IsPhoneSession);
+            }
+            // Recheck if a notification was missed or session details were still changing.
+            if (watch) Changed.WaitOne(1000);
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-
-        using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
-            "--ports=3190,3191");
-        while (!bridge.WaitForExit(1000))
-        {
-            if (IsPhoneSession()) continue;
-            bridge.Kill(entireProcessTree: true);
-            bridge.WaitForExit();
-            return 0;
-        }
-        return bridge.ExitCode;
+        while (watch);
+        return 0;
     }
 }

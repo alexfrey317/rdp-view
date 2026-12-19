@@ -42,6 +42,9 @@ internal static class WtsApi
     public static extern bool GetOverlappedResult(IntPtr file, IntPtr overlapped, out uint transferred, bool wait);
 
     [DllImport("kernel32.dll")]
+    public static extern bool CancelIoEx(IntPtr file, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
@@ -127,7 +130,7 @@ internal sealed class BridgeSession : IDisposable
     // WTSVirtualChannelRead fails with ERROR_IO_INCOMPLETE as soon as another thread writes to the
     // channel, and calling it again starts a second read into the same buffer. So read the channel's
     // file handle directly, one overlapped read at a time. Writes keep using the channel handle.
-    public void Run()
+    public void Run(Func<bool> active)
     {
         if (!WtsApi.WTSVirtualChannelQuery(_channel, WtsApi.WTSVirtualFileHandle, out var info, out _))
         {
@@ -153,12 +156,27 @@ internal sealed class BridgeSession : IDisposable
         {
             var chunk = new byte[Size];
             using var message = new MemoryStream();
+            var lastCheck = Stopwatch.GetTimestamp();
             while (true)
             {
+                if (Stopwatch.GetElapsedTime(lastCheck).TotalMilliseconds >= 250)
+                {
+                    if (!active()) return;
+                    lastCheck = Stopwatch.GetTimestamp();
+                }
+                done.Reset();
                 Marshal.StructureToPtr(
                     new NativeOverlapped { EventHandle = done.SafeWaitHandle.DangerousGetHandle() }, overlapped, false);
                 bool started = WtsApi.ReadFile(file, buffer, Size, IntPtr.Zero, overlapped) ||
                     Marshal.GetLastWin32Error() == WtsApi.ERROR_IO_PENDING;
+                while (started && !done.WaitOne(250))
+                {
+                    if (active()) continue;
+                    // Drain the cancelled read before freeing the native buffers.
+                    WtsApi.CancelIoEx(file, overlapped);
+                    WtsApi.GetOverlappedResult(file, overlapped, out _, true);
+                    return;
+                }
                 if (!started || !WtsApi.GetOverlappedResult(file, overlapped, out var read, true))
                 {
                     var err = Marshal.GetLastWin32Error();
@@ -296,8 +314,11 @@ internal sealed class BridgeSession : IDisposable
     }
 }
 
-internal static class Program
+public static class Bridge
 {
+    public static void TraceQualification(TimeSpan elapsed) =>
+        BridgeSession.Trace($"launcher qualified in {elapsed.TotalMilliseconds:F0} ms");
+
     private const string ChannelName = "rdpview";
     private static int RetryDelay(int failures) => Math.Min(1000, 50 << Math.Min(failures, 5));
 
@@ -308,13 +329,17 @@ internal static class Program
             return RunSelfTest();
         }
 
-        var ports = ParseAllowedPorts(args);
-        Console.WriteLine($"[bridge] waiting for RDP DVC '{ChannelName}' (allowed localhost ports: {string.Join(", ", ports)})");
+        Serve(ParseAllowedPorts(args), () => true);
+        return 0;
+    }
+
+    public static void Serve(HashSet<int> ports, Func<bool> active)
+    {
 
         var failures = 0;
         var start = Stopwatch.GetTimestamp();
         BridgeSession.Trace("opening channel");
-        while (true)
+        while (active())
         {
             var attempt = Stopwatch.GetTimestamp();
             var handle = WtsApi.WTSVirtualChannelOpenEx(
@@ -335,7 +360,10 @@ internal static class Program
             Console.WriteLine($"[bridge] attached to DVC '{ChannelName}'");
             BridgeSession.Trace($"attached, retries {failures}, open {Stopwatch.GetElapsedTime(attempt).TotalMilliseconds:F0} ms, total {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
             using (var session = new BridgeSession(handle, ports))
-                session.Run();
+            {
+                if (!active()) return;
+                session.Run(active);
+            }
             Thread.Sleep(500);
             start = Stopwatch.GetTimestamp();
             failures = 0;
