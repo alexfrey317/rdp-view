@@ -10,7 +10,11 @@ Deck only answers requests addressed to `127.0.0.1:3191`, so RDPView listens on 
 
 Publish both .NET projects into the same folder.
 
-Run `RdpViewLauncher.exe` in the signed-in user’s interactive session at logon and remote reconnect. It checks the active RDP session and client name before starting the bridge. The bridge may reach only the two app ports. Windows authenticates the user. The launcher exits for ordinary desktop clients.
+Run `RdpViewLauncher.exe --watch` in the signed-in user's interactive session at logon. Use one scheduled instance with no time limit and ignore overlapping triggers. It waits for Windows session changes and runs the bridge in the same process only for an active RDPView client. The bridge may reach only the two app ports. Windows authenticates the user.
+
+For one-shot mode, omit `--watch` and trigger at logon and remote reconnect. The launcher exits for ordinary desktop clients. Stop the watcher before changing modes. Keep the launcher and bridge from the same build together.
+
+The local `bridge.log` records session qualification, channel open time, retry count, first traffic and failures. Compare these timestamps with the Windows session reconnect time to isolate slow launches.
 
 Run both executables with `--self-test`.
 
@@ -22,4 +26,6 @@ When you need an installable build, commit and push to `main`, then run `./check
 
 The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.
 
-With a saved sign-in the app connects as soon as it opens and shows the app used last. The links `rdpview://deck` and `rdpview://progress` pick the app. For one home screen icon per app, make two Shortcuts that open those links. Inside LiveContainer, wrap each link in the app's launch URL as `&open-url=` followed by the link in Base64 (`cmRwdmlldzovL2RlY2s=` for Deck, `cmRwdmlldzovL3Byb2dyZXNz` for Progress).
+With a saved sign-in the app connects as soon as it opens. WebKit starts during sign-in. Once the channel opens, the selected app loads first and the other follows in the background. The console reports milliseconds since the connection attempt began. Check time to first interaction on the phone separately.
+
+The links `rdpview://deck` and `rdpview://progress` pick the app. Otherwise the last app opens. For one home screen icon per app, make two Shortcuts that open those links. Inside LiveContainer, wrap each link in the app's launch URL as `&open-url=` followed by the link in Base64 (`cmRwdmlldzovL2RlY2s=` for Deck, `cmRwdmlldzovL3Byb2dyZXNz` for Progress).
