@@ -48,7 +48,15 @@ internal static class Program
                 !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
                 !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) ? 0 : 1;
 
+        var start = Stopwatch.GetTimestamp();
         if (!IsPhoneSession()) return 0;
+        try
+        {
+            File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "bridge.log"),
+                $"{DateTime.Now:HH:mm:ss.fff} launcher qualified in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms\n");
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
 
         using var bridge = Process.Start(Path.Combine(AppContext.BaseDirectory, "RdpViewBridge.exe"),
             "--ports=3190,3191");

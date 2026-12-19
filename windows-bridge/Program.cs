@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -97,6 +98,8 @@ internal sealed class BridgeSession : IDisposable
     private readonly ConcurrentDictionary<uint, Channel<byte[]>> _streams = new();
     private readonly object _writeLock = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly long _opened = Stopwatch.GetTimestamp();
+    private bool _firstMessage = true;
 
     public BridgeSession(IntPtr channel, HashSet<int> allowedPorts)
     {
@@ -104,7 +107,7 @@ internal sealed class BridgeSession : IDisposable
         _allowedPorts = allowedPorts;
     }
 
-    // Session starts and failures only. Never requests or page content.
+    // Session timings and failures only. Never requests or page content.
     private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "bridge.log");
 
     internal static void Trace(string line)
@@ -192,6 +195,11 @@ internal sealed class BridgeSession : IDisposable
             return;
         }
 
+        if (_firstMessage && _channel != IntPtr.Zero)
+        {
+            _firstMessage = false;
+            Trace($"first message after {Stopwatch.GetElapsedTime(_opened).TotalMilliseconds:F0} ms");
+        }
         switch (type)
         {
             case FrameType.Open:
@@ -291,6 +299,7 @@ internal sealed class BridgeSession : IDisposable
 internal static class Program
 {
     private const string ChannelName = "rdpview";
+    private static int RetryDelay(int failures) => Math.Min(1000, 50 << Math.Min(failures, 5));
 
     public static int Main(string[] args)
     {
@@ -302,8 +311,12 @@ internal static class Program
         var ports = ParseAllowedPorts(args);
         Console.WriteLine($"[bridge] waiting for RDP DVC '{ChannelName}' (allowed localhost ports: {string.Join(", ", ports)})");
 
+        var failures = 0;
+        var start = Stopwatch.GetTimestamp();
+        BridgeSession.Trace("opening channel");
         while (true)
         {
+            var attempt = Stopwatch.GetTimestamp();
             var handle = WtsApi.WTSVirtualChannelOpenEx(
                 WtsApi.WTS_CURRENT_SESSION,
                 ChannelName,
@@ -311,15 +324,21 @@ internal static class Program
 
             if (handle == IntPtr.Zero)
             {
-                Thread.Sleep(1000);
+                int error = Marshal.GetLastWin32Error();
+                int delay = RetryDelay(failures++);
+                if (failures <= 6 || failures % 60 == 0)
+                    BridgeSession.Trace($"open {failures} error {error} after {Stopwatch.GetElapsedTime(attempt).TotalMilliseconds:F0} ms, retry in {delay} ms");
+                Thread.Sleep(delay);
                 continue;
             }
 
             Console.WriteLine($"[bridge] attached to DVC '{ChannelName}'");
-            BridgeSession.Trace($"attached, ports {string.Join(",", ports)}");
-            using var session = new BridgeSession(handle, ports);
-            session.Run();
+            BridgeSession.Trace($"attached, retries {failures}, open {Stopwatch.GetElapsedTime(attempt).TotalMilliseconds:F0} ms, total {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
+            using (var session = new BridgeSession(handle, ports))
+                session.Run();
             Thread.Sleep(500);
+            start = Stopwatch.GetTimestamp();
+            failures = 0;
         }
     }
 
@@ -348,6 +367,8 @@ internal static class Program
 
     private static int RunSelfTest()
     {
+        if (!Enumerable.Range(0, 8).Select(RetryDelay).SequenceEqual(new[] { 50, 100, 200, 400, 800, 1000, 1000, 1000 }))
+            return 1;
         var payload = Encoding.UTF8.GetBytes("3190");
         var encoded = Framing.Encode(FrameType.Open, 42, payload);
         if (!Framing.TryDecode(encoded, out var type, out var id, out var decoded))
