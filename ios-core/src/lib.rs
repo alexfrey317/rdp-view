@@ -31,6 +31,7 @@ fn cstr_to_string(ptr: *const c_char) -> String {
 
 /// # Safety
 /// String parameters must be null or point to valid NUL-terminated C strings.
+/// The callback must remain valid for the life of the process and may run on any thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rdpview_start(
     host: *const c_char,
@@ -38,6 +39,7 @@ pub unsafe extern "C" fn rdpview_start(
     username: *const c_char,
     password: *const c_char,
     domain: *const c_char,
+    status_changed: Option<extern "C" fn()>,
 ) -> i32 {
     rdpview_stop();
 
@@ -61,7 +63,7 @@ pub unsafe extern "C" fn rdpview_start(
         },
     };
 
-    let handle = SessionHandle::new();
+    let handle = SessionHandle::new(status_changed);
     if let Ok(mut guard) = CURRENT.lock() {
         *guard = Some(handle.clone());
     }

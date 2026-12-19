@@ -6,15 +6,18 @@ struct WebAppView: View {
     let name: String
     let showOptions: () -> Void
     let disconnect: () -> Void
+    let makeWebView: @MainActor () -> WKWebView
+    let loaded: () -> Void
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
 
     var body: some View {
         ZStack {
-            WebPage(url: url, showOptions: showOptions) { success in
+            WebPage(url: url, showOptions: showOptions, makeWebView: makeWebView) { success in
                 loading = false
                 failed = !success
+                if success { loaded() }
             }
             .id(attempt)
             .opacity(loading || failed ? 0 : 1)
@@ -50,14 +53,13 @@ struct WebAppView: View {
 private struct WebPage: UIViewRepresentable {
     let url: URL
     let showOptions: () -> Void
+    let makeWebView: @MainActor () -> WKWebView
     let completion: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(showOptions: showOptions, completion: completion) }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let web = WKWebView(frame: .zero, configuration: config)
+        let web = makeWebView()
         web.navigationDelegate = context.coordinator
         web.scrollView.delaysContentTouches = false
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.options))

@@ -8,7 +8,8 @@ int32_t rdpview_start(
     uint16_t port,
     const char *username,
     const char *password,
-    const char *domain
+    const char *domain,
+    void (*status_changed)(void)
 );
 
 // Progress is served on this port. Deck is always on 3191.

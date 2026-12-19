@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var options = false
     @State private var loaded = false
     @State private var wasReady = false
+    @State private var preloadBoth = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -151,6 +152,7 @@ struct ContentView: View {
                 return
             }
         }
+        preloadBoth = false
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
                        username: login.username, password: login.password)
         if !saved { login.password = "" }
@@ -162,16 +164,19 @@ struct ContentView: View {
             if voiceOver {
                 Button("Connection options") { options = true }.frame(minHeight: 44)
             }
-            // Both pages stay loaded so that switching is instant.
+            // The selected app gets the channel first. Keep both mounted after that.
             ZStack {
-                page("Deck", port: 3191, shown: deck)
-                page("Progress", port: bridge.localPort, shown: !deck)
+                if deck || preloadBoth { page("Deck", port: 3191, shown: deck) }
+                if !deck || preloadBoth { page("Progress", port: bridge.localPort, shown: !deck) }
             }
             .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
             Button(deck ? "Switch to Progress" : "Switch to Deck") { deck.toggle() }
-            Button("Reload") { bridge.reloadToken = UUID() }
+            Button("Reload") {
+                preloadBoth = false
+                bridge.reloadToken = UUID()
+            }
             Button("Disconnect", role: .destructive) { bridge.disconnect() }
         }
         .onDisappear { options = false }
@@ -180,7 +185,11 @@ struct ContentView: View {
     @ViewBuilder
     private func page(_ name: String, port: UInt16, shown: Bool) -> some View {
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
-            WebAppView(url: url, name: name, showOptions: { options = true }, disconnect: bridge.disconnect)
+            WebAppView(url: url, name: name, showOptions: { options = true },
+                       disconnect: bridge.disconnect, makeWebView: bridge.takeWebView) {
+                bridge.record("\(name) loaded")
+                preloadBoth = true
+            }
                 .opacity(shown ? 1 : 0)
                 .allowsHitTesting(shown)
                 .accessibilityHidden(!shown)

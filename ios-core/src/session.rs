@@ -35,14 +35,16 @@ type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 pub struct SessionHandle {
     local_port: AtomicU16,
     status: Mutex<String>,
+    status_changed: Option<extern "C" fn()>,
     stopped: tokio::sync::Notify,
 }
 
 impl SessionHandle {
-    pub fn new() -> Arc<Self> {
+    pub fn new(status_changed: Option<extern "C" fn()>) -> Arc<Self> {
         Arc::new(Self {
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
+            status_changed,
             stopped: tokio::sync::Notify::new(),
         })
     }
@@ -50,6 +52,9 @@ impl SessionHandle {
     pub fn set_status(&self, msg: impl Into<String>) {
         if let Ok(mut s) = self.status.lock() {
             *s = msg.into();
+        }
+        if let Some(notify) = self.status_changed {
+            notify();
         }
     }
 
@@ -67,6 +72,19 @@ impl SessionHandle {
 }
 
 struct NoopNetworkClient;
+
+#[test]
+fn notify_after_status_change() {
+    static CALLS: AtomicU16 = AtomicU16::new(0);
+    extern "C" fn changed() {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let handle = SessionHandle::new(Some(changed));
+    handle.set_status("ready");
+    handle.set_status("disconnected");
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.status(), "disconnected");
+}
 
 impl ironrdp_tokio::NetworkClient for NoopNetworkClient {
     async fn send(
