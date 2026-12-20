@@ -9,8 +9,11 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Assets.xcassets
+        buildPhase: resources
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.alexfrey317.rdpview
         INFOPLIST_FILE: Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h

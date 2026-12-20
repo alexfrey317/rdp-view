@@ -35,6 +35,7 @@ jobs:
         working-directory: ios-app
         run: |
           xcodegen generate
+          grep -Fq 'Assets.xcassets in Resources' RDPView.xcodeproj/project.pbxproj
           xcodebuild \
             -project RDPView.xcodeproj \
             -scheme RDPView \
@@ -48,6 +49,8 @@ jobs:
             build
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RDPView.app Payload/
+          test -s Payload/RDPView.app/Assets.car
+          test "$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw Payload/RDPView.app/Info.plist)" = AppIcon
           zip -r ../RDPView.ipa Payload
 
       - name: Upload unsigned IPA artifact
