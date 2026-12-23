@@ -1,6 +1,14 @@
 using RdpViewBridge;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+internal sealed record SessionState(
+    [property: JsonPropertyName("active")] bool Active,
+    [property: JsonPropertyName("last_session")] string LastSession,
+    [property: JsonPropertyName("session_started_at")] DateTimeOffset? SessionStartedAt,
+    [property: JsonPropertyName("updated_at")] DateTimeOffset UpdatedAt);
 
 internal static class Program
 {
@@ -17,6 +25,11 @@ internal static class Program
     private static extern bool WTSWaitSystemEvent(nint server, uint mask, out uint flags);
 
     private static readonly AutoResetEvent Changed = new(false);
+
+    private static readonly string StatePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "RDPView",
+        "state.json");
 
     private static void WatchSessions()
     {
@@ -54,24 +67,92 @@ internal static class Program
 
     private static bool IsPhoneSession() => IsAppSession(Phone) || IsAppSession(OldDeck);
 
+    private static bool IsOtherActiveSession() => Matches(Info.ConnectState) && !IsPhoneSession();
+
+    internal static SessionState NextState(SessionState prev, bool isPhone, bool isOtherActive, DateTimeOffset now)
+    {
+        if (isPhone)
+        {
+            var started = prev is { Active: true, LastSession: "rdpview", SessionStartedAt: not null }
+                ? prev.SessionStartedAt
+                : now;
+            return new SessionState(true, "rdpview", started, now);
+        }
+        if (isOtherActive)
+            return new SessionState(false, "desktop", null, now);
+        return new SessionState(false, prev?.LastSession ?? "desktop", prev?.LastSession == "rdpview" ? prev.SessionStartedAt : null, now);
+    }
+
+    private static SessionState ReadState()
+    {
+        try
+        {
+            if (!File.Exists(StatePath)) return null;
+            return JsonSerializer.Deserialize<SessionState>(File.ReadAllText(StatePath));
+        }
+        catch { return null; }
+    }
+
+    private static SessionState RecordState(SessionState prev, bool isPhone, bool isOtherActive)
+    {
+        var next = NextState(prev, isPhone, isOtherActive, DateTimeOffset.UtcNow);
+        if (prev != null &&
+            prev.Active == next.Active &&
+            prev.LastSession == next.LastSession &&
+            prev.SessionStartedAt == next.SessionStartedAt)
+            return prev;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
+            var tmp = StatePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(next));
+            File.Move(tmp, StatePath, overwrite: true);
+        }
+        catch { }
+        return next;
+    }
+
+    private static bool SelfTestState()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 23, 14, 0, 0, TimeSpan.Zero);
+        var s1 = NextState(null, true, false, t0);
+        var s2 = NextState(s1, true, false, t0.AddSeconds(30));
+        var s3 = NextState(s2, false, false, t0.AddMinutes(1));
+        var s4 = NextState(s3, false, true, t0.AddMinutes(2));
+        var s5 = NextState(s4, false, false, t0.AddMinutes(3));
+        return s1 is { Active: true, LastSession: "rdpview" } && s1.SessionStartedAt == t0 &&
+            s2.SessionStartedAt == t0 &&
+            s3 is { Active: false, LastSession: "rdpview" } && s3.SessionStartedAt == t0 &&
+            s4 is { Active: false, LastSession: "desktop", SessionStartedAt: null } &&
+            s5 is { Active: false, LastSession: "desktop", SessionStartedAt: null };
+    }
+
     private static int Main(string[] args)
     {
         if (args.Contains("--self-test"))
             return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldDeck) &&
                 !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
-                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) ? 0 : 1;
+                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) &&
+                SelfTestState() ? 0 : 1;
 
         using var instance = new Mutex(true, @"Local\RDPViewLauncher", out var first);
         if (!first) return 0;
         bool watch = args.Contains("--watch");
         if (watch) new Thread(WatchSessions) { IsBackground = true }.Start();
+        var state = ReadState();
         do
         {
             var start = Stopwatch.GetTimestamp();
             if (IsPhoneSession())
             {
+                state = RecordState(state, true, false);
                 Bridge.TraceQualification(Stopwatch.GetElapsedTime(start));
                 Bridge.Serve([3190, 3191], IsPhoneSession);
+                state = RecordState(state, false, IsOtherActiveSession());
+            }
+            else
+            {
+                state = RecordState(state, false, IsOtherActiveSession());
             }
             // Recheck if a notification was missed or session details were still changing.
             if (watch) Changed.WaitOne(1000);
