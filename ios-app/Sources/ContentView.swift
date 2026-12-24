@@ -11,7 +11,7 @@ struct ContentView: View {
     @State private var options = false
     @State private var loaded = false
     @State private var wasReady = false
-    @State private var preloadBoth = false
+    @State private var keepBoth = false
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -45,13 +45,19 @@ struct ContentView: View {
         }
         // A home screen icon opens rdpview://deck or rdpview://progress.
         .onOpenURL { url in
-            if url.host == "deck" || url.host == "progress" { deck = url.host == "deck" }
+            if url.host == "deck" || url.host == "progress" { selectApp(deck: url.host == "deck") }
         }
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { resume(active: $0 == .active) }
         .overlay {
             if phase != .active { Color(uiColor: .systemBackground).ignoresSafeArea() }
         }
+    }
+
+    private func selectApp(deck next: Bool) {
+        guard deck != next else { return }
+        if bridge.hasWorkspace { keepBoth = true }
+        deck = next
     }
 
     private var busy: Bool {
@@ -152,7 +158,7 @@ struct ContentView: View {
                 return
             }
         }
-        preloadBoth = false
+        keepBoth = false
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
                        username: login.username, password: login.password)
         if !saved { login.password = "" }
@@ -164,17 +170,17 @@ struct ContentView: View {
             if voiceOver {
                 Button("Connection options") { options = true }.frame(minHeight: 44)
             }
-            // The selected app gets the channel first. Keep both mounted after that.
+            // Load the other app on the first switch, then keep both mounted.
             ZStack {
-                if deck || preloadBoth { page("Deck", port: 3191, shown: deck) }
-                if !deck || preloadBoth { page("Progress", port: bridge.localPort, shown: !deck) }
+                if deck || keepBoth { page("Deck", port: 3191, shown: deck) }
+                if !deck || keepBoth { page("Progress", port: bridge.localPort, shown: !deck) }
             }
             .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
-            Button(deck ? "Switch to Progress" : "Switch to Deck") { deck.toggle() }
+            Button(deck ? "Switch to Progress" : "Switch to Deck") { selectApp(deck: !deck) }
             Button("Reload") {
-                preloadBoth = false
+                keepBoth = false
                 bridge.reloadToken = UUID()
             }
             Button("Disconnect", role: .destructive) { bridge.disconnect() }
@@ -188,7 +194,6 @@ struct ContentView: View {
             WebAppView(url: url, name: name, showOptions: { options = true },
                        disconnect: bridge.disconnect, makeWebView: bridge.takeWebView) {
                 bridge.record("\(name) loaded")
-                preloadBoth = true
             }
                 .opacity(shown ? 1 : 0)
                 .allowsHitTesting(shown)

@@ -25,6 +25,7 @@ struct WebAppView: View {
             if loading {
                 VStack(spacing: 16) {
                     ProgressView("Opening \(name)…")
+                    Button("Connection options", action: showOptions)
                     Button("Disconnect", action: disconnect)
                 }
             } else if failed {
@@ -36,6 +37,7 @@ struct WebAppView: View {
                         failed = false
                         attempt += 1
                     }.buttonStyle(.borderedProminent)
+                    Button("Connection options", action: showOptions)
                     Button("Disconnect", action: disconnect)
                 }
             }

@@ -2,7 +2,7 @@
 
 Connect the iPhone to the VPN and sign in to the Windows workstation from RDPView. One connection serves both Deck and Progress. Tap with two fingers to switch app, reload or disconnect.
 
-Each app loads in its own WKWebView through the RDP virtual channel, which relays each connection to the app's own server on the workstation: Progress on port 3190 and Deck's local site on port 3191. The phone runs the real pages, so nothing here needs to change when either app does. Both pages stay loaded, so switching between them does not reconnect.
+Each app loads in its own WKWebView through the RDP virtual channel, which relays each connection to the app's own server on the workstation: Progress on port 3190 and Deck's local site on port 3191. The phone runs the real pages, so nothing here needs to change when either app does. Only the selected page loads at first. Switching opens the other page over the same connection, then both stay loaded.
 
 Deck only answers requests addressed to `127.0.0.1:3191`, so RDPView listens on that same port on the iPhone. Push notifications are unavailable.
 
@@ -26,6 +26,6 @@ When you need an installable build, commit and push to `main`, then run `./check
 
 The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.
 
-With a saved sign-in the app connects as soon as it opens. WebKit starts during sign-in. Once the channel opens, the selected app loads first and the other follows in the background. The console reports milliseconds since the connection attempt began. Check time to first interaction on the phone separately.
+With a saved sign-in the app connects as soon as it opens. WebKit starts during sign-in. When Windows advertises Suppress Output support, RDPView requests that it pause desktop graphics. The web apps use the virtual channel and never display those graphics. The console reports milliseconds since the connection attempt began. Check time to first interaction on the phone separately.
 
 The links `rdpview://deck` and `rdpview://progress` pick the app. Otherwise the last app opens. For one home screen icon per app, make two Shortcuts that open those links. Inside LiveContainer, wrap each link in the app's launch URL as `&open-url=` followed by the link in Base64 (`cmRwdmlldzovL2RlY2s=` for Deck, `cmRwdmlldzovL3Byb2dyZXNz` for Progress).
