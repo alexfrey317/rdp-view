@@ -240,6 +240,40 @@ pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
     }
 }
 
+// RDPView only renders the two web apps. Ask Windows to treat the unused
+// desktop as minimized while the virtual channel continues to carry traffic.
+fn suppress_desktop(
+    stage: &ironrdp_session::ActiveStage,
+    supported: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    if !supported {
+        return Ok(None);
+    }
+    stage
+        .encode_suppress_output(None)
+        .map(Some)
+        .map_err(|e| format!("suppress desktop: {e}"))
+}
+
+#[test]
+fn suppress_only_when_negotiated() {
+    let stage = ActiveStageBuilder {
+        static_channels: ironrdp_svc::StaticChannelSet::new(),
+        user_channel_id: 1001,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build();
+    assert!(suppress_desktop(&stage, false).unwrap().is_none());
+    let frame = suppress_desktop(&stage, true).unwrap().unwrap();
+    // TS_SUPPRESS_OUTPUT_PDU, allowDisplayUpdates = 0, no desktop rectangle.
+    assert!(frame.ends_with(&[0x23, 0, 0, 0, 0, 0, 0, 0]));
+}
+
 async fn run_session_inner(
     params: ConnectParams,
     handle: Arc<SessionHandle>,
@@ -313,6 +347,13 @@ async fn run_session_inner(
         pointer_software_rendering: false,
     }
     .build();
+
+    if let Some(frame) = suppress_desktop(&active_stage, conn_result.suppress_output_support)? {
+        tls_framed
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("tls write suppress desktop: {e}"))?;
+    }
 
     let mut image = DecodedImage::new(
         ironrdp_graphics::image_processing::PixelFormat::RgbA32,
