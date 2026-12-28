@@ -33,7 +33,7 @@ final class RdpBridge: ObservableObject {
     }
 
     var connectionError: String {
-        if status.hasPrefix("error: loopback bind") { return "Another app on this iPhone is using Deck’s port." }
+        if status.hasPrefix("error: loopback bind") { return "Another app on this iPhone is using Mosaic’s port." }
         return "Connection failed. Check your VPN, workstation and sign-in."
     }
 

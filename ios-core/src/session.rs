@@ -27,7 +27,8 @@ pub struct ConnectParams {
     pub domain: Option<String>,
 }
 
-const DECK: u16 = 3191;
+// Mosaic, the app for the agents that run on the workstation.
+const MOSAIC: u16 = 3200;
 const PROGRESS: u16 = 3190;
 
 type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
@@ -278,8 +279,8 @@ async fn run_session_inner(
     params: ConnectParams,
     handle: Arc<SessionHandle>,
 ) -> Result<(), String> {
-    // Deck only answers requests whose Host is its own port, so mirror that port here.
-    let deck = bind(DECK).await?;
+    // Mosaic only answers requests whose Host is its own port, so mirror that port here.
+    let mosaic = bind(MOSAIC).await?;
     let progress = bind(0).await?;
     let port = progress
         .local_addr()
@@ -370,9 +371,9 @@ async fn run_session_inner(
 
     loop {
         tokio::select! {
-            accepted = deck.accept(), if dvc_channel_id.is_some() => {
+            accepted = mosaic.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
-                    open_stream(sock, DECK, next_stream_id, &streams, &out_frame_tx);
+                    open_stream(sock, MOSAIC, next_stream_id, &streams, &out_frame_tx);
                     next_stream_id += 1;
                 }
             }

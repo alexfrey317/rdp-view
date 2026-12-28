@@ -12,7 +12,7 @@ int32_t rdpview_start(
     void (*status_changed)(void)
 );
 
-// Progress is served on this port. Deck is always on 3191.
+// Progress is served on this port. Mosaic is always on 3200.
 uint16_t rdpview_local_port(void);
 char *rdpview_status(void);
 void rdpview_free_string(char *ptr);

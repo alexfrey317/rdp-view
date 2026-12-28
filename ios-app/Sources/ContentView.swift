@@ -43,9 +43,11 @@ struct ContentView: View {
                 notice = "Couldn’t read Keychain. Sign in again."
             }
         }
-        // A home screen icon opens rdpview://deck or rdpview://progress.
+        // A home screen icon opens rdpview://mosaic or rdpview://progress.
+        // rdpview://deck, its name before, still opens it.
         .onOpenURL { url in
-            if url.host == "deck" || url.host == "progress" { selectApp(deck: url.host == "deck") }
+            let mosaic = url.host == "mosaic" || url.host == "deck"
+            if mosaic || url.host == "progress" { selectApp(deck: mosaic) }
         }
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { resume(active: $0 == .active) }
@@ -172,13 +174,13 @@ struct ContentView: View {
             }
             // Load the other app on the first switch, then keep both mounted.
             ZStack {
-                if deck || keepBoth { page("Deck", port: 3191, shown: deck) }
+                if deck || keepBoth { page("Mosaic", port: 3200, shown: deck) }
                 if !deck || keepBoth { page("Progress", port: bridge.localPort, shown: !deck) }
             }
             .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
-            Button(deck ? "Switch to Progress" : "Switch to Deck") { selectApp(deck: !deck) }
+            Button(deck ? "Switch to Progress" : "Switch to Mosaic") { selectApp(deck: !deck) }
             Button("Reload") {
                 keepBoth = false
                 bridge.reloadToken = UUID()

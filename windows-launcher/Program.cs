@@ -147,7 +147,9 @@ internal static class Program
             {
                 state = RecordState(state, true, false);
                 Bridge.TraceQualification(Stopwatch.GetElapsedTime(start));
-                Bridge.Serve([3190, 3191], IsPhoneSession);
+                // Progress, Mosaic, and Deck's older phone page for an iPhone app
+                // from before it opened Mosaic.
+                Bridge.Serve([3190, 3200, 3191], IsPhoneSession);
                 state = RecordState(state, false, IsOtherActiveSession());
             }
             else
