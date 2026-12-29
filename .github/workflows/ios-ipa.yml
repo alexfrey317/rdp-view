@@ -2,13 +2,21 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Where to build. The Intel runner is for when GitHub is short of Apple silicon ones.
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
 
 permissions:
   contents: read
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
 
