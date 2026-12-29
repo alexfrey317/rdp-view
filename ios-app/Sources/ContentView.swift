@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @AppStorage("mobile_deck") private var deck = true
+    @AppStorage("mobile_mosaic") private var mosaic = true
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var login = Login()
     @State private var saved = false
@@ -44,10 +44,8 @@ struct ContentView: View {
             }
         }
         // A home screen icon opens rdpview://mosaic or rdpview://progress.
-        // rdpview://deck, its name before, still opens it.
         .onOpenURL { url in
-            let mosaic = url.host == "mosaic" || url.host == "deck"
-            if mosaic || url.host == "progress" { selectApp(deck: mosaic) }
+            if url.host == "mosaic" || url.host == "progress" { selectApp(mosaic: url.host == "mosaic") }
         }
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { resume(active: $0 == .active) }
@@ -56,10 +54,10 @@ struct ContentView: View {
         }
     }
 
-    private func selectApp(deck next: Bool) {
-        guard deck != next else { return }
+    private func selectApp(mosaic next: Bool) {
+        guard mosaic != next else { return }
         if bridge.hasWorkspace { keepBoth = true }
-        deck = next
+        mosaic = next
     }
 
     private var busy: Bool {
@@ -174,13 +172,13 @@ struct ContentView: View {
             }
             // Load the other app on the first switch, then keep both mounted.
             ZStack {
-                if deck || keepBoth { page("Mosaic", port: 3200, shown: deck) }
-                if !deck || keepBoth { page("Progress", port: bridge.localPort, shown: !deck) }
+                if mosaic || keepBoth { page("Mosaic", port: 3200, shown: mosaic) }
+                if !mosaic || keepBoth { page("Progress", port: bridge.localPort, shown: !mosaic) }
             }
             .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
-            Button(deck ? "Switch to Progress" : "Switch to Mosaic") { selectApp(deck: !deck) }
+            Button(mosaic ? "Switch to Progress" : "Switch to Mosaic") { selectApp(mosaic: !mosaic) }
             Button("Reload") {
                 keepBoth = false
                 bridge.reloadToken = UUID()

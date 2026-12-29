@@ -56,8 +56,8 @@ internal static class Program
     }
 
     private const string Phone = "rdpview-ios";
-    // The IPA from before Deck and Progress shared one connection used this name for Deck.
-    private const string OldDeck = "rdpview-mobile";
+    // The IPA from before the two apps shared one connection used this name.
+    private const string OldPhone = "rdpview-mobile";
 
     private static bool IsClient(string name, string expected) =>
         string.Equals(name, expected, StringComparison.OrdinalIgnoreCase);
@@ -65,7 +65,7 @@ internal static class Program
     private static bool IsAppSession(string client) =>
         Matches(Info.ConnectState) && Matches(Info.ClientProtocolType) && Matches(Info.ClientName, client);
 
-    private static bool IsPhoneSession() => IsAppSession(Phone) || IsAppSession(OldDeck);
+    private static bool IsPhoneSession() => IsAppSession(Phone) || IsAppSession(OldPhone);
 
     private static bool IsOtherActiveSession() => Matches(Info.ConnectState) && !IsPhoneSession();
 
@@ -130,9 +130,9 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Contains("--self-test"))
-            return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldDeck) &&
-                !IsClient("desktop", OldDeck) && !IsClient("rdpview-ios2", Phone) &&
-                !IsClient(Phone, OldDeck) && !IsClient(OldDeck, Phone) && !IsClient(null, OldDeck) &&
+            return IsClient("RDPVIEW-IOS", Phone) && IsClient("RDPVIEW-MOBILE", OldPhone) &&
+                !IsClient("desktop", OldPhone) && !IsClient("rdpview-ios2", Phone) &&
+                !IsClient(Phone, OldPhone) && !IsClient(OldPhone, Phone) && !IsClient(null, OldPhone) &&
                 SelfTestState() ? 0 : 1;
 
         using var instance = new Mutex(true, @"Local\RDPViewLauncher", out var first);
@@ -147,7 +147,7 @@ internal static class Program
             {
                 state = RecordState(state, true, false);
                 Bridge.TraceQualification(Stopwatch.GetElapsedTime(start));
-                // Progress, Mosaic, and Deck's older phone page for an iPhone app
+                // Progress, Mosaic, and the port an older iPhone app
                 // from before it opened Mosaic.
                 Bridge.Serve([3190, 3200, 3191], IsPhoneSession);
                 state = RecordState(state, false, IsOtherActiveSession());
