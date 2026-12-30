@@ -1,8 +1,12 @@
 import SwiftUI
 
+private enum WorkspaceApp: String, CaseIterable {
+    case mosaic, progress, relay
+}
+
 struct ContentView: View {
     @StateObject private var bridge = RdpBridge()
-    @AppStorage("mobile_mosaic") private var mosaic = true
+    @AppStorage("workspace") private var app: WorkspaceApp = UserDefaults.standard.object(forKey: "mobile_mosaic") as? Bool == false ? .progress : .mosaic
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var login = Login()
     @State private var saved = false
@@ -11,7 +15,7 @@ struct ContentView: View {
     @State private var options = false
     @State private var loaded = false
     @State private var wasReady = false
-    @State private var keepBoth = false
+    @State private var opened = Set<WorkspaceApp>()
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -43,9 +47,8 @@ struct ContentView: View {
                 notice = "Couldn’t read Keychain. Sign in again."
             }
         }
-        // A home screen icon opens rdpview://mosaic or rdpview://progress.
         .onOpenURL { url in
-            if url.host == "mosaic" || url.host == "progress" { selectApp(mosaic: url.host == "mosaic") }
+            if let next = WorkspaceApp(rawValue: url.host ?? "") { selectApp(next) }
         }
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { resume(active: $0 == .active) }
@@ -54,10 +57,9 @@ struct ContentView: View {
         }
     }
 
-    private func selectApp(mosaic next: Bool) {
-        guard mosaic != next else { return }
-        if bridge.hasWorkspace { keepBoth = true }
-        mosaic = next
+    private func selectApp(_ next: WorkspaceApp) {
+        if bridge.hasWorkspace { opened.insert(app) }
+        app = next
     }
 
     private var busy: Bool {
@@ -158,7 +160,7 @@ struct ContentView: View {
                 return
             }
         }
-        keepBoth = false
+        opened.removeAll()
         bridge.connect(host: login.host, port: 3389, domain: login.domain,
                        username: login.username, password: login.password)
         if !saved { login.password = "" }
@@ -170,17 +172,25 @@ struct ContentView: View {
             if voiceOver {
                 Button("Connection options") { options = true }.frame(minHeight: 44)
             }
-            // Load the other app on the first switch, then keep both mounted.
             ZStack {
-                if mosaic || keepBoth { page("Mosaic", port: 3200, shown: mosaic) }
-                if !mosaic || keepBoth { page("Progress", port: bridge.localPort, shown: !mosaic) }
+                if app == .mosaic || opened.contains(.mosaic) {
+                    page("Mosaic", port: 3200, shown: app == .mosaic)
+                }
+                if app == .progress || opened.contains(.progress) {
+                    page("Progress", port: bridge.localPort, shown: app == .progress)
+                }
+                if app == .relay {
+                    RelayView(active: phase != .background && bridge.status == "ready") { options = true }
+                }
             }
             .id(bridge.reloadToken)
         }
         .confirmationDialog("Connection", isPresented: $options) {
-            Button(mosaic ? "Switch to Progress" : "Switch to Mosaic") { selectApp(mosaic: !mosaic) }
+            ForEach(WorkspaceApp.allCases.filter { $0 != app }, id: \.self) { next in
+                Button("Switch to \(next.rawValue.capitalized)") { selectApp(next) }
+            }
             Button("Reload") {
-                keepBoth = false
+                opened.removeAll()
                 bridge.reloadToken = UUID()
             }
             Button("Disconnect", role: .destructive) { bridge.disconnect() }

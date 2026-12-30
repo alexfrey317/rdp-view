@@ -14,6 +14,8 @@ int32_t rdpview_start(
 
 // Progress is served on this port. Mosaic is always on 3200.
 uint16_t rdpview_local_port(void);
+// Caller owns the connected socket, or -1 if disconnected.
+int32_t rdpview_relay_open(void);
 char *rdpview_status(void);
 void rdpview_free_string(char *ptr);
 void rdpview_stop(void);

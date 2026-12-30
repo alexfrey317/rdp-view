@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
@@ -222,7 +223,8 @@ internal sealed class BridgeSession : IDisposable
         {
             case FrameType.Open:
                 var portText = Encoding.UTF8.GetString(payload).Trim();
-                if (!int.TryParse(portText, out var port) || !_allowedPorts.Contains(port))
+                int port = 0;
+                if (portText != "relay" && (!int.TryParse(portText, out port) || !_allowedPorts.Contains(port)))
                 {
                     Console.WriteLine($"[bridge] rejected stream {streamId} -> port '{portText}'");
                     SendFrame(FrameType.Close, streamId, ReadOnlySpan<byte>.Empty);
@@ -248,21 +250,24 @@ internal sealed class BridgeSession : IDisposable
 
     private async Task RelayAsync(uint id, int port, Channel<byte[]> requests, CancellationToken token)
     {
-        using var client = new TcpClient { NoDelay = true };
+        using var pipe = port == 0 ? new NamedPipeClientStream(".", ChromeHost.PipeName,
+            PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly) : null;
+        using var client = port == 0 ? null : new TcpClient { NoDelay = true };
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         try
         {
             stop.CancelAfter(TimeSpan.FromSeconds(3));
-            await client.ConnectAsync(System.Net.IPAddress.Loopback, port, stop.Token);
+            if (pipe != null) await pipe.ConnectAsync(stop.Token);
+            else await client!.ConnectAsync(System.Net.IPAddress.Loopback, port, stop.Token);
             stop.CancelAfter(Timeout.Infinite);
-            var net = client.GetStream();
+            Stream net = (Stream?)pipe ?? client!.GetStream();
             var send = WriteRequestsAsync(requests.Reader, net, stop.Token);
             var receive = ReadResponsesAsync(id, net, stop.Token);
             await Task.WhenAny(send, receive);
             stop.Cancel();
             await Task.WhenAll(send, receive);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or UnauthorizedAccessException)
         {
             // A closed or unreachable service ends just this stream.
         }
@@ -274,13 +279,13 @@ internal sealed class BridgeSession : IDisposable
         }
     }
 
-    private static async Task WriteRequestsAsync(ChannelReader<byte[]> reader, NetworkStream net, CancellationToken token)
+    private static async Task WriteRequestsAsync(ChannelReader<byte[]> reader, Stream net, CancellationToken token)
     {
         await foreach (var chunk in reader.ReadAllAsync(token))
             await net.WriteAsync(chunk, token);
     }
 
-    private async Task ReadResponsesAsync(uint id, NetworkStream net, CancellationToken token)
+    private async Task ReadResponsesAsync(uint id, Stream net, CancellationToken token)
     {
         var buffer = new byte[16384];
         while (true)
@@ -324,6 +329,9 @@ public static class Bridge
 
     public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0].StartsWith("chrome-extension://", StringComparison.Ordinal))
+            return ChromeHost.Run().GetAwaiter().GetResult();
+
         if (args.Contains("--self-test"))
         {
             return RunSelfTest();
