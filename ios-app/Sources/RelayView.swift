@@ -13,30 +13,39 @@ struct RelayView: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                RelayCanvas(browser: browser, options: options)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .allowsHitTesting(!browser.waiting && browser.notice == nil)
-                    .clipped()
+                Color(uiColor: .systemBackground)
                 if let notice = browser.notice {
                     VStack(spacing: 16) {
                         Image(systemName: "globe").font(.system(size: 48)).foregroundStyle(.blue)
                         Text(notice).multilineTextAlignment(.center).foregroundStyle(.secondary)
                         Button("Reconnect", action: browser.connect).buttonStyle(.bordered)
                     }.padding(32)
+                } else if let failure = browser.failure {
+                    VStack(spacing: 16) {
+                        Text(failure).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                        if browser.web != nil { Button("Try again", action: browser.reload).buttonStyle(.bordered) }
+                    }.padding(32)
+                } else if let web = browser.web {
+                    RelayCanvas(web: web, options: options)
+                        .id(ObjectIdentifier(web))
+                        .allowsHitTesting(!browser.switching)
+                        .clipped()
                 } else if browser.current?.url.isEmpty == true {
                     VStack(spacing: 16) {
                         Image(systemName: "globe").font(.system(size: 52)).foregroundStyle(.blue)
                         Text(browser.current?.title ?? "New Tab").font(.title2.bold())
                         Text("Search or enter an address below.").foregroundStyle(.secondary)
                     }
-                } else if browser.waiting {
+                } else {
                     ProgressView("Opening Chrome…")
                 }
                 if editing {
                     Color.black.opacity(0.2).onTapGesture { editingTab = nil }
                 }
             }
-            if browser.current?.loading == true { ProgressView().progressViewStyle(.linear) }
+            ProgressView(value: browser.progress)
+                .opacity(browser.progress > 0 && browser.progress < 1 && browser.failure == nil ? 1 : 0)
+                .frame(height: 2)
             VStack(spacing: 4) {
                 addressBar.disabled(browser.openingTab)
                 if !editing { toolbar.disabled(browser.openingTab) }
@@ -75,7 +84,7 @@ struct RelayView: View {
                         .submitLabel(.go)
                         .onSubmit {
                             if destination == browser.selected && !address.isEmpty {
-                                browser.send("go", id: destination, text: address)
+                                browser.go(address)
                             }
                             editingTab = nil
                         }
@@ -83,16 +92,16 @@ struct RelayView: View {
                         .accessibilityLabel("Clear address")
                 } else {
                     Button {
-                        address = browser.current?.url ?? ""
+                        address = browser.url?.absoluteString ?? ""
                         editingTab = browser.selected
                     } label: {
                         HStack {
-                            Image(systemName: browser.current?.url.hasPrefix("http:") == true ? "exclamationmark.triangle" : "globe")
-                            Text(browser.current?.host ?? "Search or enter address")
+                            Image(systemName: browser.url?.scheme == "http" ? "exclamationmark.triangle" : "globe")
+                            Text(browser.url?.host ?? "Search or enter address")
                                 .lineLimit(1).frame(maxWidth: .infinity)
                         }.contentShape(Rectangle())
                     }
-                    control("Reload", "arrow.clockwise") { browser.send("reload") }
+                    control("Reload", "arrow.clockwise", action: browser.reload)
                 }
             }
             .padding(.leading, 14).padding(.trailing, editing ? 14 : 0)
@@ -100,9 +109,8 @@ struct RelayView: View {
             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             .foregroundStyle(.primary)
             .simultaneousGesture(DragGesture(minimumDistance: 48).onEnded { swipe in
-                guard !editing, let i = browser.tabs.firstIndex(where: { $0.id == browser.selected }) else { return }
-                let next = i + (swipe.translation.width < 0 ? 1 : -1)
-                if browser.tabs.indices.contains(next) { browser.send("select", id: browser.tabs[next].id) }
+                guard !editing, abs(swipe.translation.width) > abs(swipe.translation.height) else { return }
+                browser.swipe(by: swipe.translation.width < 0 ? 1 : -1)
             })
             if editing { Button("Cancel") { editingTab = nil } }
         }
@@ -110,20 +118,14 @@ struct RelayView: View {
 
     private var toolbar: some View {
         HStack {
-            control("Back", "chevron.left") { browser.send("back") }
+            control("Back", "chevron.left") { browser.history(back: true) }
             Spacer()
-            if browser.typing {
-                control("Hide keyboard", "keyboard.chevron.compact.down") {
-                    browser.screen?.resignFirstResponder()
-                }
-            } else {
-                control("Forward", "chevron.right") { browser.send("forward") }
-            }
+            control("Forward", "chevron.right") { browser.history(back: false) }
             Spacer()
             control("New tab", "plus", action: newTab)
                 .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             Spacer()
-            Button { overview = true } label: {
+            Button { browser.snapshot(); overview = true } label: {
                 Text("\(browser.tabs.count)").font(.caption.bold())
                     .frame(width: 24, height: 24)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 2))
@@ -133,7 +135,7 @@ struct RelayView: View {
             Menu {
                 Button(action: newTab) { Label("New tab", systemImage: "plus") }
                 if let current = browser.current {
-                    if let url = URL(string: current.url), !current.url.isEmpty {
+                    if let url = browser.url {
                         ShareLink(item: url)
                     }
                     Button(role: .destructive) { browser.send("close", id: current.id) } label: {
@@ -141,6 +143,7 @@ struct RelayView: View {
                     }
                 }
                 Button(action: options) { Label("Connection options", systemImage: "desktopcomputer") }
+                Text("Tabs sync with Chrome. Website sign-ins stay on this iPhone.")
             } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }.accessibilityLabel("More")

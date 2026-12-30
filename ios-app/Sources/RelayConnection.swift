@@ -2,25 +2,23 @@ import Foundation
 
 struct ChromeTab: Decodable, Identifiable {
     let id: Int
+    let key: String
     let title: String
     let url: String
-    let loading: Bool
 
     var host: String { URL(string: url)?.host ?? "New Tab" }
 }
 
 struct RelayMessage: Decodable {
     let type: String
+    let revision: Int?
     let id: Int?
     let tabs: [ChromeTab]?
-    let data: Data?
-    let seq: Int?
-    let visible: Bool?
     let message: String?
 }
 
 // Chrome native messaging uses a little-endian length followed by UTF-8 JSON.
-// Reads and writes run independently so a large frame can't block touch input.
+// Keep blocking pipe I/O off the UI thread.
 final class RelayConnection {
     private let socket: FileHandle
     private let writer = DispatchQueue(label: "Relay.input", qos: .userInteractive)

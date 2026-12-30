@@ -8,16 +8,24 @@ Mosaic only answers requests addressed to `127.0.0.1:3200`, so RDPView listens o
 
 ## Relay
 
-Relay shows the active web tab in your regular Windows Chrome profile. The address bar, tab grid and controls run on the phone. Swipe across the address bar to change tabs. Opening, editing or closing a tab affects the desktop immediately, including unsaved work. The grid caches previews of tabs visited on this connection.
+Relay follows the active tab in your regular Windows Chrome profile. WebKit on the iPhone loads each site directly, so scrolling, zooming and typing happen locally. The phone needs its own network access to the site, including VPN where required. Sign in separately on the phone. Cookies, form input, scroll position and running page state stay on each device.
 
-1. Publish and run the matching Windows launcher and bridge as described below.
-2. In one Windows Chrome profile, open `chrome://extensions`, enable Developer mode if allowed, and load `relay/extension` unpacked. Copy its extension ID.
-3. In Windows PowerShell run `.\relay\register.ps1 -ExtensionId <id> -Bridge 'C:\path\to\RdpViewBridge.exe'` with the published executable. This registers the native host for only that extension and Windows account. Click the Relay extension once or restart Chrome.
-4. Open `rdpview://relay` or choose Relay in the connection menu. Start on a regular HTTP or HTTPS tab. Chrome shows a debugging notice while sharing. Cancel pauses sharing across phone reconnects. Click the extension in Chrome to resume during that browser session. Incognito, Chrome settings, protected pages and tabs blocked by policy are unavailable.
+Swipe across the address bar to change tabs. The phone keeps up to four recent pages in memory. Opening, navigating or closing a shared tab affects the desktop and can discard unsaved work. Addresses and ordinary top-level links you follow on the phone also open in Chrome. This can make the same GET request twice. Avoid using Relay for one-time links. Scripts, form submissions and redirects on the phone aren't replayed on the desktop, so pages can diverge. Chrome URL changes are picked up on the phone. Searches use Google.
 
-Chrome renders the actual tab at the phone's size. Leaving Relay detaches the debugger and restores the desktop viewport. Sites can reflow on resize. Page gestures and typing travel to Windows, so they depend on network latency. Chrome's native messages pass through a current-user named pipe, the RDP channel and a private socket pair. Relay opens no browser control port. Only enable it on a trusted workstation. The extension has broad tab and debugger permissions.
+1. Run the RDPView Windows launcher as described below. An existing launcher with Relay support can stay running. Publish the background helper with `dotnet publish relay -c Release`. Copy just `Relay.exe` from `relay/bin/Release/net9.0-windows/win-x64/publish/` to a Windows machine with the .NET 9 runtime.
+2. On the desktop, open `chrome://inspect/#remote-debugging` in your regular Windows Chrome. Enable remote debugging only if permitted. No extension or registry changes are needed. If the control is disabled by policy, Relay cannot connect this way.
+3. Run `Relay.exe` and approve the connection in Chrome. Select a regular web tab. Relay runs in the background without a terminal. Starting it again in the same Windows session has no effect. The approved connection survives phone reconnects. After restarting Chrome or stopping Relay, run it and approve again.
+4. Open `rdpview://relay` or choose Relay in the phone menu. To stop Relay, end `Relay.exe` in Task Manager. Disable remote debugging in Chrome when you no longer need it.
 
-For the headless integration test on Linux, run `./check` first, make `playwright-core` available to Node and run `CHROMIUM=/path/to/chromium node relay/test.cjs`. The test creates a temporary profile, loads the unpacked extension and native host and edits a local fixture in the same live tab.
+Chrome's approval grants broad browser access. Use this only on a trusted workstation. The helper connects to Chrome on loopback and serves one current-user pipe in the same Windows session. The RDP virtual channel carries tab titles, addresses, IDs and commands. The local-rendering client sends no viewport size or touch events and requests no images. Update both the iPhone app and the helper for this mode. Older phone builds still use the screencast protocol.
+
+Relay uses Chrome's default browser context. It shows web tabs and new tabs, excluding incognito and settings pages. Chrome reports an active tab per window. With several windows, choose a tab in the phone grid to disambiguate.
+
+Back and Forward use this phone’s history. Sites that require insecure HTTP may be blocked by iOS. Use HTTPS where possible.
+
+Test local rendering's bridge with `CHROMIUM=/path/to/chromium node --test relay/local.test.cjs` after `./check` with `playwright-core` installed. Run the Swift navigation checks with `bash relay/check-navigation.sh`.
+
+For a headless integration test on Linux, run `./check` first, make `playwright-core` available to Node and run `CHROMIUM=/path/to/chromium node relay/test.cjs`. The test runs the real helper against an isolated temporary profile and local fixture. On Windows, also set `RELAY_BRIDGE` to the published `Relay.exe`. After publishing, run `node --test relay/headless.test.cjs` to check that the Windows build runs without a console. With Node 22+ and `ws` 8 installed, run `node --test relay/attachment.test.cjs` on Linux for page attachment timing. These tests use a temporary debugging endpoint and do not exercise the desktop approval prompt.
 
 ## Windows
 
