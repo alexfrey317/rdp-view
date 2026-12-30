@@ -1,4 +1,4 @@
-// Linux integration test. A temporary Chromium profile talks to the real native host.
+// Use an isolated profile. No extension, native host registration or real browser data.
 const {chromium} = require('playwright-core');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -6,44 +6,44 @@ const net = require('node:net');
 const http = require('node:http');
 const assert = require('node:assert/strict');
 const {once} = require('node:events');
-const {createHash} = require('node:crypto');
+const {spawn} = require('node:child_process');
+const os = require('node:os');
 const {setTimeout: delay} = require('node:timers/promises');
 
 async function test() {
-    const profile = fs.mkdtempSync('/tmp/relay-test-');
-    const extension = path.resolve(__dirname, 'extension');
-    const id = createHash('sha256').update(extension).digest('hex').slice(0,32)
-        .replace(/./g, x => String.fromCharCode(97 + parseInt(x,16)));
-    const hosts = path.join(profile, 'NativeMessagingHosts');
-    fs.mkdirSync(hosts);
-    const host = path.resolve(__dirname, '../windows-bridge/bin/Debug/net9.0-windows/RdpViewBridge');
-    fs.writeFileSync(path.join(hosts, 'com.rdpview.relay.json'), JSON.stringify({
-        name: 'com.rdpview.relay', description: 'Relay', path: host, type: 'stdio',
-        allowed_origins: ['chrome-extension://' + id + '/']
-    }));
+    const base = fs.mkdtempSync(path.join(os.tmpdir(),'relay-'));
+    const profile = path.join(base,'Google','Chrome','User Data');
+    const host = process.env.RELAY_BRIDGE || path.resolve(__dirname, '../windows-bridge/bin/Debug/net9.0-windows/RdpViewBridge');
     const server = http.createServer((req,res) => {
         res.setHeader('Content-Type', 'text/html');
         res.end('<meta name="viewport" content="width=device-width"><title>Fixture</title><input style="font-size:20px"><div style="height:3000px;background:linear-gradient(red,blue)"></div>');
     }).listen(0, '127.0.0.1');
     await once(server,'listening');
-    let browser, socket;
+    let browser, socket, helper;
     try {
         browser = await chromium.launchPersistentContext(profile, {
             executablePath: process.env.CHROMIUM, headless: true, channel: 'chromium',
-            env: {...process.env, DOTNET_ROLL_FORWARD: 'Major', TMPDIR: profile},
-            args: ['--disable-extensions-except=' + extension, '--load-extension=' + extension]
+            args: ['--remote-debugging-port=0']
         });
         const page = browser.pages()[0];
         await page.goto('http://127.0.0.1:' + server.address().port);
         await page.fill('input','desktop');
         await page.locator('input').blur();
-        for (let i = 0; i < 60 && !socket; i++) {
-            const pipe = fs.readdirSync(profile).find(f => f.startsWith('CoreFxPipe_RDPView.Relay.'));
-            if (pipe) socket = net.connect(path.join(profile,pipe));
-            else await delay(50);
+        helper = spawn(host,['--relay'],{
+            env:{...process.env, DOTNET_ROLL_FORWARD:'Major', LOCALAPPDATA:base, TMPDIR:base},
+            stdio:['ignore','pipe','inherit']
+        });
+        let ready = '';
+        helper.stdout.on('data', chunk => { ready += chunk; });
+        async function connect() {
+            for (let i=0; i<150 && !ready.includes('Ready:') && helper.exitCode === null; i++) await delay(20);
+            const name = ready.match(/Ready: (RDPView\.Relay\.\d+)/)?.[1];
+            assert(name, 'Bridge did not connect without the Chrome extension');
+            ready = '';
+            socket = net.connect(process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(base,'CoreFxPipe_' + name));
+            await once(socket,'connect');
+            socket.on('data', receive);
         }
-        assert(socket, 'Chrome did not launch the native host');
-        await once(socket, 'connect');
         let bytes = Buffer.alloc(0);
         const received = [];
         let acknowledge = true;
@@ -53,7 +53,9 @@ async function test() {
             length.writeUInt32LE(body.length);
             socket.write(Buffer.concat([length, body]));
         };
-        socket.on('data', chunk => {
+        function receive(chunk) {
+            // A final frame can arrive after the phone ends its side of the pipe.
+            if (this !== socket || !this.writable) return;
             bytes = Buffer.concat([bytes,chunk]);
             while (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32LE()) {
                 const end = bytes.readUInt32LE() + 4;
@@ -62,7 +64,7 @@ async function test() {
                 received.push(msg);
                 if (acknowledge && msg.seq) send({type:'ack',seq:msg.seq});
             }
-        });
+        }
         async function wait(match) {
             for (let i = 0; i < 150; i++) {
                 const found = received.find(match);
@@ -71,21 +73,10 @@ async function test() {
             }
             throw Error(JSON.stringify(received.map(({data,...m}) => m)));
         }
-        // Reproduce Chromium not emitting a screencast frame until the next repaint.
-        const worker = browser.serviceWorkers()[0];
-        await worker.evaluate(() => {
-            const dispatch = chrome.debugger.sendCommand.bind(chrome.debugger);
-            chrome.debugger.sendCommand = (tab, method, params) => {
-                if (method !== 'Page.startScreencast') return dispatch(tab, method, params);
-                chrome.debugger.sendCommand = dispatch;
-                globalThis.start = () => dispatch(tab, method, params);
-                return Promise.resolve();
-            };
-        });
+        await connect();
         send({type:'size',width:390,height:720});
         const {id: tab} = await wait(m => m.type === 'tabs');
         const frame = await wait(m => m.type === 'frame' && m.id === tab);
-        await worker.evaluate(() => globalThis.start());
         assert.equal(Buffer.from(frame.data,'base64').readUInt16BE(),0xffd8);
         assert.equal(await page.evaluate(() => innerWidth),390);
         send({type:'touchStart', id:tab, points:[{x:120,y:20}]});
@@ -131,12 +122,21 @@ async function test() {
         socket.end();
         await page.waitForFunction(() => innerWidth !== 390, null, {timeout:3000});
         assert.equal(await page.inputValue('input'), 'desktop mobile');
+        await other.close();
+        bytes = Buffer.alloc(0);
+        received.length = 0;
+        await connect();
+        send({type:'size',width:390,height:720});
+        await wait(m => m.type === 'frame');
+        assert.equal(await page.inputValue('input'), 'desktop mobile');
+        console.log('Reconnected to the same live browser without restarting the helper');
         console.log('Tab creation, navigation, switching, closing and layout restoration passed');
     } finally {
         socket?.destroy();
+        helper?.kill();
         await browser?.close();
         server.close();
-        fs.rmSync(profile,{recursive:true,force:true});
+        fs.rmSync(base,{recursive:true,force:true});
     }
 }
 test().catch(e => {console.error(e); process.exitCode = 1;});

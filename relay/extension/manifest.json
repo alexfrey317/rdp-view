@@ -1,9 +1,0 @@
-{
-  "manifest_version": 3,
-  "name": "RDPView Relay",
-  "description": "Use your open Chrome tabs from RDPView on your iPhone.",
-  "version": "1.0",
-  "permissions": ["debugger", "tabs", "search", "nativeMessaging"],
-  "background": { "service_worker": "relay.js" },
-  "action": { "default_title": "Connect RDPView Relay" }
-}

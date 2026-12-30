@@ -3,6 +3,8 @@ windows-bridge/bin/
 windows-bridge/obj/
 windows-launcher/bin/
 windows-launcher/obj/
+relay/bin/
+relay/obj/
 ios-app/RDPView.xcodeproj/
 ios-app/build/
 ios-app/Payload/

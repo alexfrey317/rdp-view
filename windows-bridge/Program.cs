@@ -327,10 +327,17 @@ public static class Bridge
     private const string ChannelName = "rdpview";
     private static int RetryDelay(int failures) => Math.Min(1000, 50 << Math.Min(failures, 5));
 
+    public static int RunRelay()
+    {
+        // Reserve the session before Chrome asks for approval, including on double-launch.
+        using var instance = new Mutex(false, @"Local\RDPView.Relay.Host", out var first);
+        return first ? ChromeHost.Run().GetAwaiter().GetResult() : 0;
+    }
+
     public static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0].StartsWith("chrome-extension://", StringComparison.Ordinal))
-            return ChromeHost.Run().GetAwaiter().GetResult();
+        if (args is ["--relay"])
+            return RunRelay();
 
         if (args.Contains("--self-test"))
         {
