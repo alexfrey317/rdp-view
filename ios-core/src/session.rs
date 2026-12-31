@@ -11,8 +11,8 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_svc::ChannelFlags;
 use ironrdp_tokio::{FramedWrite, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::dvc::{DvcEvent, RawDvcBytes, RdpViewDvc};
@@ -35,7 +35,6 @@ type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 
 pub struct SessionHandle {
     local_port: AtomicU16,
-    pub relay: Mutex<Option<mpsc::Sender<UnixStream>>>,
     status: Mutex<String>,
     status_changed: Option<extern "C" fn()>,
     stopped: tokio::sync::Notify,
@@ -45,7 +44,6 @@ impl SessionHandle {
     pub fn new(status_changed: Option<extern "C" fn()>) -> Arc<Self> {
         Arc::new(Self {
             local_port: AtomicU16::new(0),
-            relay: Mutex::new(None),
             status: Mutex::new("connecting".to_string()),
             status_changed,
             stopped: tokio::sync::Notify::new(),
@@ -173,12 +171,13 @@ async fn bind(port: u16) -> Result<TcpListener, String> {
 }
 
 fn open_stream(
-    sock: impl AsyncRead + AsyncWrite + Send + 'static,
-    target: impl ToString,
+    sock: TcpStream,
+    target_port: u16,
     sid: u32,
     streams: &Streams,
     out_frame_tx: &mpsc::UnboundedSender<Frame>,
 ) {
+    let _ = sock.set_nodelay(true);
     let (to_sock_tx, mut to_sock_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     if let Ok(mut map) = streams.lock() {
         map.insert(sid, to_sock_tx);
@@ -186,19 +185,18 @@ fn open_stream(
     let _ = out_frame_tx.send(Frame {
         kind: FrameType::Open,
         stream_id: sid,
-        payload: target.to_string().into_bytes(),
+        payload: target_port.to_string().into_bytes(),
     });
     let out_tx = out_frame_tx.clone();
     let streams_ref = streams.clone();
     tokio::spawn(async move {
-        let (mut r, mut w) = tokio::io::split(sock);
+        let (mut r, mut w) = sock.into_split();
         let writer = tokio::spawn(async move {
             while let Some(chunk) = to_sock_rx.recv().await {
                 if w.write_all(&chunk).await.is_err() {
                     break;
                 }
             }
-            let _ = w.shutdown().await;
         });
         let mut buf = [0u8; 16384];
         loop {
@@ -228,37 +226,6 @@ fn open_stream(
         }
         writer.abort();
     });
-}
-
-#[tokio::test]
-async fn relay_is_private_and_closes_with_the_channel() {
-    let (mut phone, relay) = UnixStream::pair().unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let streams: Streams = Arc::default();
-    open_stream(relay, "relay", 2, &streams, &tx);
-    let open = rx.recv().await.unwrap();
-    assert_eq!(
-        (open.kind, open.stream_id, open.payload),
-        (FrameType::Open, 2, b"relay".to_vec())
-    );
-    phone.write_all(b"touch").await.unwrap();
-    assert_eq!(rx.recv().await.unwrap().payload, b"touch");
-    streams
-        .lock()
-        .unwrap()
-        .remove(&2)
-        .unwrap()
-        .send(b"frame".to_vec())
-        .unwrap();
-    let mut bytes = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        phone.read_to_end(&mut bytes),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(bytes, b"frame");
 }
 
 pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
@@ -398,8 +365,6 @@ async fn run_session_inner(
     handle.set_status("waiting for windows bridge");
 
     let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
-    let (relay_tx, mut relay_rx) = mpsc::channel(1);
-    *handle.relay.lock().unwrap() = Some(relay_tx);
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let mut next_stream_id = 1u32;
     let mut dvc_channel_id: Option<u32> = None;
@@ -408,21 +373,15 @@ async fn run_session_inner(
         tokio::select! {
             accepted = mosaic.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
-                    let _ = sock.set_nodelay(true);
                     open_stream(sock, MOSAIC, next_stream_id, &streams, &out_frame_tx);
                     next_stream_id += 1;
                 }
             }
             accepted = progress.accept(), if dvc_channel_id.is_some() => {
                 if let Ok((sock, _)) = accepted {
-                    let _ = sock.set_nodelay(true);
                     open_stream(sock, PROGRESS, next_stream_id, &streams, &out_frame_tx);
                     next_stream_id += 1;
                 }
-            }
-            Some(sock) = relay_rx.recv(), if dvc_channel_id.is_some() => {
-                open_stream(sock, "relay", next_stream_id, &streams, &out_frame_tx);
-                next_stream_id += 1;
             }
             Some(ev) = dvc_event_rx.recv() => {
                 match ev {

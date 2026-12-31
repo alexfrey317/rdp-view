@@ -72,30 +72,6 @@ pub unsafe extern "C" fn rdpview_start(
     0
 }
 
-// A private socket pair keeps Chrome control out of reach of web pages and other apps.
-#[unsafe(no_mangle)]
-pub extern "C" fn rdpview_relay_open() -> i32 {
-    use std::os::fd::IntoRawFd;
-    let _guard = runtime().enter();
-    let Some((app, channel)) = tokio::net::UnixStream::pair().ok() else {
-        return -1;
-    };
-    let Some(app) = app.into_std().ok() else {
-        return -1;
-    };
-    let sender = CURRENT
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref()?.relay.lock().ok()?.clone());
-    if app.set_nonblocking(false).is_ok()
-        && let Some(tx) = sender
-        && tx.try_send(channel).is_ok()
-    {
-        return app.into_raw_fd();
-    }
-    -1
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rdpview_local_port() -> u16 {
     if let Ok(guard) = CURRENT.lock()

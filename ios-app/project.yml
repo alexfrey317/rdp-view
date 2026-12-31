@@ -9,10 +9,6 @@ targets:
     platform: iOS
     sources:
       - path: Sources
-        excludes:
-          - RelayPage.html
-      - path: Sources/RelayPage.html
-        buildPhase: resources
       - path: Assets.xcassets
         buildPhase: resources
     settings:

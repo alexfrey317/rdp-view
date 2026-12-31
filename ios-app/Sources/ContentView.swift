@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum WorkspaceApp: String, CaseIterable {
-    case mosaic, progress, relay
+    case mosaic, progress
 }
 
 struct ContentView: View {
@@ -178,9 +178,6 @@ struct ContentView: View {
                 }
                 if app == .progress || opened.contains(.progress) {
                     page("Progress", port: bridge.localPort, shown: app == .progress)
-                }
-                if app == .relay {
-                    RelayView(active: phase != .background && bridge.status == "ready") { options = true }
                 }
             }
             .id(bridge.reloadToken)
