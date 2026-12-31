@@ -99,6 +99,19 @@ enum VpnCookieCache {
         return CachedSession(gatewayURL: targetGateway, cookie: entry.cookie)
     }
 
+    static func loadAny() -> CachedSession? {
+        guard let data = try? LoginStore.readRaw(account),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              Date().timeIntervalSince(entry.savedAt) < maxAge,
+              !entry.cookie.isEmpty else {
+            return nil
+        }
+        let targetGateway = (entry.resolvedGatewayURL?.isEmpty == false)
+            ? entry.resolvedGatewayURL!
+            : entry.gatewayURL
+        return CachedSession(gatewayURL: targetGateway, cookie: entry.cookie)
+    }
+
     static func hasWarmSession(forGateway gatewayURL: String, username: String) -> Bool {
         load(forGateway: gatewayURL, username: username) != nil
     }

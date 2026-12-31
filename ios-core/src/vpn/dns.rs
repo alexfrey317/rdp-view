@@ -97,13 +97,6 @@ pub fn parse_a_response(
     if (flags & 0x0200) != 0 {
         return Err("DNS response truncated (TC=1)".to_string());
     }
-    let rcode = flags & 0x000f;
-    if rcode == 3 {
-        return Ok(DnsReply::NxDomain);
-    }
-    if rcode != 0 {
-        return Err(format!("DNS server returned error rcode {rcode}"));
-    }
 
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
@@ -128,6 +121,14 @@ pub fn parse_a_response(
     }
     if !matched_question {
         return Err("DNS response question does not match query".to_string());
+    }
+
+    let rcode = flags & 0x000f;
+    if rcode == 3 {
+        return Ok(DnsReply::NxDomain);
+    }
+    if rcode != 0 {
+        return Err(format!("DNS server returned error rcode {rcode}"));
     }
 
     let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
@@ -311,6 +312,15 @@ mod tests {
         resp[7] = 1;
         resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]);
         let err = parse_a_response(0x5555, "target.corp.example", &resp).unwrap_err();
+        assert!(err.contains("question"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_mismatched_question_in_nxdomain_reply() {
+        let mut resp = build_a_query(0x5556, "other.corp.example").unwrap();
+        resp[2] = 0x81;
+        resp[3] = 0x83; // RCODE=3 (NXDOMAIN)
+        let err = parse_a_response(0x5556, "target.corp.example", &resp).unwrap_err();
         assert!(err.contains("question"), "unexpected error: {err}");
     }
 

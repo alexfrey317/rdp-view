@@ -165,6 +165,12 @@ struct ContentView: View {
                             statusBanner(icon: "info.circle.fill", text: notice, tint: .secondary)
                         }
 
+                        if bridge.isSigningOutVpn {
+                            statusBanner(icon: "lock.slash.fill", text: "Confirming VPN sign-out with gateway…", tint: .indigo)
+                        } else if let signOutNotice = bridge.signOutNotice, !signOutNotice.isEmpty {
+                            statusBanner(icon: "exclamationmark.shield.fill", text: signOutNotice, tint: .orange)
+                        }
+
                         if bridge.status.hasPrefix("error") {
                             errorRecoveryBanner
                         }
@@ -846,7 +852,7 @@ struct ContentView: View {
             }
         }
         if gatewayChanged {
-            VpnCookieCache.clear()
+            bridge.clearVpnSession(for: newVpn)
         }
         try LoginStore.save(newLogin)
         try LoginStore.saveVpnSettings(newVpn)

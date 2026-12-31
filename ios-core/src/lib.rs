@@ -3,9 +3,11 @@ mod framing;
 mod session;
 pub mod vpn;
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::Serialize;
 use session::{ConnectParams, SessionHandle, run_session, run_session_with_transport};
@@ -13,6 +15,11 @@ use vpn::{GatewayUrl, VpnConfig, VpnTransport};
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CURRENT: Mutex<Option<Arc<SessionHandle>>> = Mutex::new(None);
+static STOPPING: OnceLock<Mutex<HashMap<u64, Arc<SessionHandle>>>> = OnceLock::new();
+
+fn stopping_map() -> &'static Mutex<HashMap<u64, Arc<SessionHandle>>> {
+    STOPPING.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -121,6 +128,26 @@ pub extern "C" fn rdpview_stop_keep_vpn() {
         && let Some(h) = guard.take()
     {
         h.stop_keep_vpn();
+    }
+}
+
+/// Stops the current session synchronously and returns its session ID so a background
+/// `rdpview_vpn_confirm_logout` call can await CSTP BYE delivery without racing newer sessions.
+#[unsafe(no_mangle)]
+pub extern "C" fn rdpview_stop_for_logout() -> u64 {
+    let handle = CURRENT.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        let id = h.id();
+        h.stop();
+        if let Ok(mut map) = stopping_map().lock() {
+            if map.len() >= 8 {
+                map.clear();
+            }
+            map.insert(id, h);
+        }
+        id
+    } else {
+        0
     }
 }
 
@@ -296,3 +323,60 @@ pub unsafe extern "C" fn rdpview_vpn_sso_finish(
         }),
     }
 }
+
+#[derive(Serialize)]
+struct VpnLogoutResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Waits for an active session stopped by `rdpview_stop_for_logout` to confirm CSTP BYE,
+/// falling back to a short CSTP logout connection if `gateway_url` and `cookie` are provided.
+///
+/// # Safety
+/// String parameters must be null or point to valid NUL-terminated C strings.
+/// The caller must free the returned pointer with `rdpview_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdpview_vpn_confirm_logout(
+    session_id: u64,
+    gateway_url: *const c_char,
+    cookie: *const c_char,
+) -> *mut c_char {
+    let raw_url = cstr_to_string(gateway_url);
+    let cookie_str = cstr_to_string(cookie);
+    let stopping_handle = if session_id != 0 {
+        stopping_map()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&session_id))
+    } else {
+        None
+    };
+
+    let res: Result<(), String> = runtime().block_on(async {
+        if let Some(h) = stopping_handle
+            && h.wait_vpn_bye_confirmed(Duration::from_millis(2500)).await
+        {
+            return Ok(());
+        }
+        if raw_url.trim().is_empty() || cookie_str.trim().is_empty() {
+            return Ok(());
+        }
+        let gw = GatewayUrl::parse(&raw_url)?;
+        let tls = vpn::platform_tls_config()?;
+        vpn::logout_cstp(&gw, &cookie_str, tls).await
+    });
+
+    match res {
+        Ok(()) => json_to_c_string(&VpnLogoutResponse {
+            ok: true,
+            error: None,
+        }),
+        Err(e) => json_to_c_string(&VpnLogoutResponse {
+            ok: false,
+            error: Some(e),
+        }),
+    }
+}
+

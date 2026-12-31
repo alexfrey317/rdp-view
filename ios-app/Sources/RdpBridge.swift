@@ -51,6 +51,8 @@ final class RdpBridge: ObservableObject {
     @Published var interactiveAuthWebView: WKWebView?
     @Published var mfaCode: String?
     @Published var customError: String?
+    @Published var isSigningOutVpn: Bool = false
+    @Published var signOutNotice: String?
 
     fileprivate static weak var current: RdpBridge?
     private var prepared: WKWebView?
@@ -58,6 +60,14 @@ final class RdpBridge: ObservableObject {
     private var authTask: Task<Void, Never>?
     private var activeAuthController: VpnAuthController?
     private var connectAttemptId: UInt64 = 0
+    private var signOutAttemptId: UInt64 = 0
+    private var activeVpnGateway: String?
+    private var activeVpnCookie: String?
+
+    private struct VpnLogoutResult: Decodable {
+        let ok: Bool
+        let error: String?
+    }
 
     private struct PendingConnect {
         let host: String
@@ -97,8 +107,12 @@ final class RdpBridge: ObservableObject {
     }
 
     func clearVpnSession(for vpn: VpnSettings) {
+        let cached = VpnCookieCache.loadAny()
         VpnCookieCache.clear()
         refreshWarmVpnSession(for: vpn)
+        if let cached {
+            confirmVpnLogout(sessionId: 0, gateway: cached.gatewayURL, cookie: cached.cookie)
+        }
     }
 
     var activeStages: [ConnectionStage] {
@@ -159,9 +173,14 @@ final class RdpBridge: ObservableObject {
         persistVpnSession: Bool = true
     ) {
         connectAttemptId &+= 1
+        signOutAttemptId &+= 1
         let attemptId = connectAttemptId
         cancelInFlightAuth()
         customError = nil
+        signOutNotice = nil
+        isSigningOutVpn = false
+        activeVpnGateway = nil
+        activeVpnCookie = nil
         mfaCode = nil
         isAuthenticatingBiometrics = false
         localPort = 0
@@ -219,11 +238,30 @@ final class RdpBridge: ObservableObject {
         customError = nil
         mfaCode = nil
         isAuthenticatingBiometrics = false
+
+        let cached = signOutVpn ? VpnCookieCache.loadAny() : nil
+        let logoutGateway = activeVpnGateway ?? cached?.gatewayURL
+        let logoutCookie = activeVpnCookie ?? cached?.cookie
+        activeVpnGateway = nil
+        activeVpnCookie = nil
+
         if signOutVpn || !persistVpnSession {
-            rdpview_stop()
             if signOutVpn {
                 VpnCookieCache.clear()
                 hasWarmVpnSession = false
+            }
+            let hasCookieToRevoke = logoutGateway != nil && logoutCookie != nil
+            if usingVpn || hasCookieToRevoke {
+                let stoppedId = rdpview_stop_for_logout()
+                if stoppedId != 0 || hasCookieToRevoke {
+                    confirmVpnLogout(
+                        sessionId: stoppedId,
+                        gateway: logoutGateway ?? "",
+                        cookie: logoutCookie ?? ""
+                    )
+                }
+            } else {
+                rdpview_stop()
             }
         } else if usingVpn {
             // Preserve the VPN gateway session on ordinary disconnect so quick reconnects skip SSO.
@@ -234,6 +272,44 @@ final class RdpBridge: ObservableObject {
         status = "idle"
         stageDetail = ""
         localPort = 0
+    }
+
+    private func confirmVpnLogout(sessionId: UInt64, gateway: String, cookie: String) {
+        signOutAttemptId &+= 1
+        let myId = signOutAttemptId
+        isSigningOutVpn = true
+        signOutNotice = nil
+
+        Task { [weak self] in
+            let result: Result<Void, Error> = await Task.detached(priority: .utility) {
+                let rawPtr: UnsafeMutablePointer<CChar>? = gateway.withCString { gwC in
+                    cookie.withCString { ckC in
+                        rdpview_vpn_confirm_logout(sessionId, gwC, ckC)
+                    }
+                }
+                guard let rawPtr else {
+                    return .failure(VpnAuthError.failed("Empty logout response."))
+                }
+                defer { rdpview_free_string(rawPtr) }
+                let json = String(cString: rawPtr)
+                guard let decoded = try? JSONDecoder().decode(VpnLogoutResult.self, from: Data(json.utf8)) else {
+                    return .failure(VpnAuthError.failed("Unreadable logout response."))
+                }
+                if decoded.ok {
+                    return .success(())
+                }
+                return .failure(VpnAuthError.failed(decoded.error ?? "Gateway did not confirm sign-out."))
+            }.value
+
+            guard let self, self.signOutAttemptId == myId else { return }
+            self.isSigningOutVpn = false
+            switch result {
+            case .success:
+                self.signOutNotice = nil
+            case .failure:
+                self.signOutNotice = "Cleared local VPN session, but couldn’t reach the gateway to confirm sign-out. The server session will expire automatically."
+            }
+        }
     }
 
     // MARK: - Connection Paths
@@ -261,6 +337,8 @@ final class RdpBridge: ObservableObject {
         status = "connecting vpn"
         stage = .tunnel
         stageDetail = reusedVpnSession ? "Opening tunnel with active session…" : "Opening secure tunnel…"
+        activeVpnGateway = gateway
+        activeVpnCookie = cookie
         let rc = attempt.host.withCString { h in
             attempt.username.withCString { u in
                 attempt.password.withCString { p in
@@ -275,6 +353,8 @@ final class RdpBridge: ObservableObject {
             }
         }
         if rc != 0 {
+            activeVpnGateway = nil
+            activeVpnCookie = nil
             fail("Invalid VPN or workstation configuration.")
             return
         }
@@ -434,6 +514,8 @@ final class RdpBridge: ObservableObject {
            !retriedExpiredCookie,
            let attempt = pending {
             retriedExpiredCookie = true
+            activeVpnGateway = nil
+            activeVpnCookie = nil
             rdpview_stop_keep_vpn()
             VpnCookieCache.clear()
             hasWarmVpnSession = false
@@ -449,6 +531,12 @@ final class RdpBridge: ObservableObject {
 
         if status != next {
             let failed = next.hasPrefix("error")
+            if next == "error: vpn auth expired" {
+                activeVpnGateway = nil
+                activeVpnCookie = nil
+                VpnCookieCache.clear()
+                hasWarmVpnSession = false
+            }
             if failed || next == "disconnected" {
                 prepared = nil
                 pending = nil

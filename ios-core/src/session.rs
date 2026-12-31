@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize, ServerName};
 use ironrdp_dvc::{DrdynvcClient, DvcMessage, encode_dvc_messages};
@@ -75,26 +76,41 @@ const PROGRESS: u16 = 3190;
 
 type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct SessionHandle {
+    id: u64,
     local_port: AtomicU16,
     status: Mutex<String>,
     status_changed: Option<extern "C" fn()>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     _stop_rx: tokio::sync::watch::Receiver<bool>,
     send_vpn_bye: AtomicBool,
+    vpn_tunnel_spawned: AtomicBool,
+    vpn_bye_tx: tokio::sync::watch::Sender<Option<bool>>,
+    _vpn_bye_rx: tokio::sync::watch::Receiver<Option<bool>>,
 }
 
 impl SessionHandle {
     pub fn new(status_changed: Option<extern "C" fn()>) -> Arc<Self> {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (vpn_bye_tx, vpn_bye_rx) = tokio::sync::watch::channel(None);
         Arc::new(Self {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
             status_changed,
             stop_tx,
             _stop_rx: stop_rx,
             send_vpn_bye: AtomicBool::new(true),
+            vpn_tunnel_spawned: AtomicBool::new(false),
+            vpn_bye_tx,
+            _vpn_bye_rx: vpn_bye_rx,
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn set_status(&self, msg: impl Into<String>) {
@@ -122,6 +138,31 @@ impl SessionHandle {
         self.send_vpn_bye.load(Ordering::SeqCst)
     }
 
+    pub fn mark_vpn_tunnel_spawned(&self) {
+        self.vpn_tunnel_spawned.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_vpn_tunnel_spawned(&self) -> bool {
+        self.vpn_tunnel_spawned.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_vpn_bye_outcome(&self, confirmed: bool) {
+        self.vpn_bye_tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(confirmed);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub async fn wait_vpn_bye_confirmed(&self, timeout: Duration) -> bool {
+        let mut rx = self.vpn_bye_tx.subscribe();
+        let res = tokio::time::timeout(timeout, rx.wait_for(|v| v.is_some())).await;
+        matches!(res, Ok(Ok(val)) if *val == Some(true))
+    }
+
     pub async fn stopped_notified(&self) {
         let mut rx = self.stop_tx.subscribe();
         let _ = rx.wait_for(|&stopped| stopped).await;
@@ -135,6 +176,16 @@ impl SessionHandle {
     pub fn stop_keep_vpn(&self) {
         self.send_vpn_bye.store(false, Ordering::SeqCst);
         self.stop_tx.send_replace(true);
+    }
+}
+
+struct SessionExitGuard(Arc<SessionHandle>);
+
+impl Drop for SessionExitGuard {
+    fn drop(&mut self) {
+        if !self.0.has_vpn_tunnel_spawned() {
+            self.0.mark_vpn_bye_outcome(false);
+        }
     }
 }
 
@@ -304,6 +355,7 @@ pub async fn run_session_with_transport<T: RdpTransport>(
     mosaic_port: u16,
     handle: Arc<SessionHandle>,
 ) {
+    let _exit_guard = SessionExitGuard(handle.clone());
     let result = tokio::select! {
         biased;
         () = handle.stopped_notified() => Ok(()),

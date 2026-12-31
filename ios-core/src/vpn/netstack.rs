@@ -156,6 +156,14 @@ fn create_interface(config: &CstpConfig, device: &mut ChannelDevice, now: SmolIn
     iface
 }
 
+struct ByeOutcomeGuard(Arc<SessionHandle>);
+
+impl Drop for ByeOutcomeGuard {
+    fn drop(&mut self) {
+        self.0.mark_vpn_bye_outcome(false);
+    }
+}
+
 pub async fn open_vpn_tcp<S>(
     channel: CstpChannel<S>,
     target_host: &str,
@@ -168,10 +176,12 @@ where
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let target_host = target_host.to_string();
     let bg_handle = handle.clone();
+    bg_handle.mark_vpn_tunnel_spawned();
 
     // Run DNS + virtual TCP setup inside the spawned tunnel task so cancelling the
     // outer session future during setup still lets this task send CSTP BYE cleanly.
     tokio::spawn(async move {
+        let _bye_guard = ByeOutcomeGuard(bg_handle.clone());
         let epoch = StdInstant::now();
         let config = channel.config;
         let (raw_reader, mut cstp_writer) = tokio::io::split(channel.stream);
@@ -514,11 +524,15 @@ async fn write_frame_cancellable<W: AsyncWrite + Unpin>(
 async fn send_bye_if_needed<W: AsyncWrite + Unpin>(cstp_writer: &mut W, handle: &SessionHandle) {
     if handle.should_send_vpn_bye() {
         let bye = encode_bye("User disconnected");
-        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-            cstp_writer.write_all(&bye).await?;
-            cstp_writer.flush().await
-        })
-        .await;
+        let bye_ok = matches!(
+            tokio::time::timeout(Duration::from_millis(1500), async {
+                cstp_writer.write_all(&bye).await?;
+                cstp_writer.flush().await
+            })
+            .await,
+            Ok(Ok(()))
+        );
+        handle.mark_vpn_bye_outcome(bye_ok);
     }
 }
 
@@ -823,14 +837,18 @@ async fn drive_tunnel<R, W>(
                         None
                     };
                     let bye = encode_bye("User disconnected");
-                    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-                        if let Some(tail) = partial_tail {
-                            cstp_writer.write_all(&tail).await?;
-                        }
-                        cstp_writer.write_all(&bye).await?;
-                        cstp_writer.flush().await
-                    })
-                    .await;
+                    let bye_ok = matches!(
+                        tokio::time::timeout(Duration::from_millis(1500), async {
+                            if let Some(tail) = partial_tail {
+                                cstp_writer.write_all(&tail).await?;
+                            }
+                            cstp_writer.write_all(&bye).await?;
+                            cstp_writer.flush().await
+                        })
+                        .await,
+                        Ok(Ok(()))
+                    );
+                    handle.mark_vpn_bye_outcome(bye_ok);
                 }
                 break;
             }

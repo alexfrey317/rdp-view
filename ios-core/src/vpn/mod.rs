@@ -17,6 +17,7 @@ use tokio_rustls::client::TlsStream;
 use crate::session::{ConnectedStream, RdpTransport, SessionHandle};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayUrl {
@@ -196,6 +197,40 @@ pub async fn connect_tls_stream(
         .await
         .map_err(|_| format!("TLS handshake timed out with {}", gateway.host_header()))?
         .map_err(|e| format!("VPN gateway TLS handshake failed: {e}"))
+}
+
+/// Explicitly terminates a gateway `webvpn` session over CSTP (`BYE`).
+/// A `401`/`403` response means the gateway already invalidated the cookie and counts as success.
+pub async fn logout_cstp(
+    gateway: &GatewayUrl,
+    cookie: &str,
+    tls_config: Arc<ClientConfig>,
+) -> Result<(), String> {
+    tokio::time::timeout(LOGOUT_TIMEOUT, async {
+        let tls_stream = connect_tls_stream(gateway, tls_config).await?;
+        match cstp::connect_cstp(tls_stream, &gateway.host_header(), cookie).await {
+            Ok(mut channel) => {
+                use tokio::io::AsyncWriteExt;
+                let bye = cstp::encode_bye("User disconnected");
+                channel
+                    .stream
+                    .write_all(&bye)
+                    .await
+                    .map_err(|e| format!("failed sending VPN disconnect packet: {e}"))?;
+                channel
+                    .stream
+                    .flush()
+                    .await
+                    .map_err(|e| format!("failed flushing VPN disconnect packet: {e}"))?;
+                let _ = channel.stream.shutdown().await;
+                Ok(())
+            }
+            Err(cstp::CstpError::AuthExpired(_)) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "timed out contacting VPN gateway to sign out".to_string())?
 }
 
 pub struct VpnConfig {
@@ -401,6 +436,149 @@ mod tests {
             session.gateway_url,
             format!("https://localhost:{}", addr.port())
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_sso_preserves_webvpn_cookie_from_same_origin_redirect() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(ring_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for hop in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut req_buf = vec![0u8; 4096];
+                let n = tls.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if hop == 0 {
+                    assert!(req.starts_with("POST /sso-finish HTTP/1.1"));
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /complete\r\nSet-Cookie: webvpn=redirect-issued-cookie; Path=/; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    tls.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert!(req.starts_with("POST /complete HTTP/1.1"));
+                    assert!(req.contains("Cookie: webvpn=redirect-issued-cookie"));
+                    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="complete"></config-auth>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    tls.write_all(resp.as_bytes()).await.unwrap();
+                }
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let gw = GatewayUrl::parse(&format!("https://localhost:{}/", addr.port())).unwrap();
+        // A stale webvpn passed in initial_cookies must be ignored; the redirect-issued one wins.
+        let stale = [auth::GatewayCookie {
+            host: gw.host_header().to_ascii_lowercase(),
+            name: "webvpn".to_string(),
+            value: "stale-cookie".to_string(),
+        }];
+        let session = auth::finish_sso(
+            &gw,
+            "/sso-finish",
+            r#"<opaque is-for="sg"><tg>SAML</tg></opaque>"#,
+            "sso-token",
+            "tok-123",
+            None,
+            &stale,
+            client_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.cookie, "redirect-issued-cookie");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_cstp_sends_bye_and_accepts_401() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(ring_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: valid cookie -> 200 OK -> expect CSTP BYE frame.
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("CONNECT /CSCOSSLC/tunnel HTTP/1.1"));
+            assert!(req.contains("Cookie: webvpn=active-cookie"));
+            let resp = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Address: 10.10.0.2\r\nX-CSTP-Netmask: 255.255.255.255\r\nX-CSTP-MTU: 1300\r\n\r\n";
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+
+            let mut reader = cstp::CstpFrameReader::new(tls);
+            let pkt = reader.next_packet().await.unwrap();
+            assert!(
+                matches!(pkt, Some(cstp::CstpPacket::Disconnect(_))),
+                "expected CSTP BYE, got {pkt:?}"
+            );
+
+            // Connection 2: already-expired cookie -> 401 -> still confirmed signed out.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut tls2 = acceptor.accept(tcp2).await.unwrap();
+            let _ = tls2.read(&mut buf).await.unwrap();
+            tls2.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tls2.shutdown().await;
+        });
+
+        let gw = GatewayUrl::parse(&format!("https://localhost:{}", addr.port())).unwrap();
+        logout_cstp(&gw, "active-cookie", client_cfg.clone())
+            .await
+            .unwrap();
+        logout_cstp(&gw, "expired-cookie", client_cfg)
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

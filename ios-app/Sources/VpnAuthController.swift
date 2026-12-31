@@ -108,15 +108,8 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
             throw VpnAuthError.failed("Invalid SSO challenge returned by VPN gateway.")
         }
         self.challenge = challenge
-        var hosts: Set<String> = [gwHost]
-        if let finalStr = challenge.login_final_url,
-           let finalURL = URL(string: finalStr),
-           finalURL.scheme?.lowercased() == "https",
-           let finalHost = finalURL.host?.lowercased(),
-           !finalHost.isEmpty {
-            hosts.insert(finalHost)
-        }
-        self.allowedCookieHosts = hosts
+        // Capture SSO token/error cookies strictly from the resolved VPN gateway host.
+        self.allowedCookieHosts = [gwHost]
 
         onStatus(approval != nil ? "Signing in automatically…" : "Waiting for VPN sign-in…")
         let ssoToken = try await runWebAuth(loginURL: loginURL)

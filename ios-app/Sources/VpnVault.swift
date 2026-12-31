@@ -37,11 +37,29 @@ enum TOTP {
             guard let secretStr = params["secret"], let secret = decodeBase32(secretStr) else {
                 return nil
             }
-            let digits = params["digits"].flatMap(Int.init) ?? 6
-            guard digits == 6 || digits == 8 else { return nil }
-            let period = params["period"].flatMap(Double.init) ?? 30
-            guard period.isFinite, period >= 5, period <= 300 else { return nil }
-            let algo = Algorithm(rawValue: (params["algorithm"] ?? "SHA1").uppercased()) ?? .sha1
+            let digits: Int
+            if let rawDigits = params["digits"] {
+                guard let parsed = Int(rawDigits), parsed == 6 || parsed == 8 else { return nil }
+                digits = parsed
+            } else {
+                digits = 6
+            }
+            let period: TimeInterval
+            if let rawPeriod = params["period"] {
+                guard let parsed = Double(rawPeriod), parsed.isFinite, parsed >= 5, parsed <= 300 else {
+                    return nil
+                }
+                period = parsed
+            } else {
+                period = 30
+            }
+            let algo: Algorithm
+            if let rawAlgo = params["algorithm"] {
+                guard let parsed = Algorithm(rawValue: rawAlgo.uppercased()) else { return nil }
+                algo = parsed
+            } else {
+                algo = .sha1
+            }
             return Key(secret: secret, digits: digits, period: period, algorithm: algo)
         }
 

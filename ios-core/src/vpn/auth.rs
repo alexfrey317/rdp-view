@@ -452,13 +452,20 @@ pub async fn finish_sso(
         return Err("refusing cross-origin VPN SSO token submission".to_string());
     }
     let body = build_auth_reply_xml(opaque_xml, sso_input_name, sso_token, group_select)?;
-    let mut cookies = initial_cookies.to_vec();
+    // Strip any pre-existing webvpn cookie so only a freshly issued session cookie from
+    // this token exchange (including an authenticated same-origin redirect) can complete login.
+    let mut cookies: Vec<GatewayCookie> = initial_cookies
+        .iter()
+        .filter(|c| !c.name.eq_ignore_ascii_case("webvpn"))
+        .cloned()
+        .collect();
     let (final_gw, resp) =
         post_xml_with_redirects(&target, &body, &tls_config, &mut cookies, false).await?;
     let body_str = String::from_utf8_lossy(&resp.body);
     let parsed = parse_config_auth(&body_str)?;
 
-    let final_origin = format!("https://{}", final_gw.host_header());
+    let final_host = final_gw.host_header();
+    let final_origin = format!("https://{final_host}");
     if let Some(token) = parsed
         .session_token
         .map(|s| s.trim().to_string())
@@ -470,6 +477,21 @@ pub async fn finish_sso(
         });
     }
     if let Some(cookie) = resp.head.cookie("webvpn") {
+        return Ok(SsoSession {
+            cookie,
+            gateway_url: final_origin,
+        });
+    }
+    if let Some(cookie) = cookies
+        .iter()
+        .rev()
+        .find(|c| {
+            c.host.eq_ignore_ascii_case(&final_host)
+                && c.name.eq_ignore_ascii_case("webvpn")
+                && !c.value.is_empty()
+        })
+        .map(|c| c.value.clone())
+    {
         return Ok(SsoSession {
             cookie,
             gateway_url: final_origin,
