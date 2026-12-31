@@ -18,6 +18,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     private var observations = Set<AnyCancellable>()
     @Published private var requestedTab: Int?
     var switching: Bool { requestedTab != nil || openingTab }
+    var recoveryAction: String { pages.first?.submissionHost == nil ? "Try again" : "Return to page" }
     private var revision = 0
     private var deadline: Task<Void, Never>?
 
@@ -30,6 +31,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         var preview: UIImage?
         var failure: String?
         var retryURL: URL?
+        var submissionHost: String?
         var direction = 0
         init(_ key: String) { self.key = key }
     }
@@ -209,14 +211,21 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     private func load(_ destination: URL) {
         failure = nil
         pages.first?.failure = nil
+        pages.first?.submissionHost = nil
         pages.first?.retryURL = destination
         web?.load(URLRequest(url: destination))
     }
 
     func reload() {
         guard !switching, web != nil else { return }
-        if failure != nil, let retryURL = pages.first?.retryURL { load(retryURL) }
-        else { web?.reload() }
+        if failure != nil, let page = pages.first {
+            if let retryURL = page.retryURL { load(retryURL) }
+            else {
+                // Return to the form without submitting it a second time.
+                page.failure = nil
+                failure = nil
+            }
+        } else { web?.reload() }
     }
 
     func history(back: Bool) {
@@ -263,6 +272,11 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
                 return
             }
         }
+        if action.targetFrame?.isMainFrame == true, let page = pages.first(where: { $0.view === webView }) {
+            let get = action.request.httpMethod == "GET"
+            page.retryURL = get ? action.request.url : nil
+            page.submissionHost = get ? nil : action.request.url?.host ?? "this site"
+        }
         decisionHandler(.allow)
     }
 
@@ -275,11 +289,36 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         let error = error as NSError
         guard let page = pages.first(where: { $0.view === webView }), error.code != NSURLErrorCancelled,
               !(error.domain == "WebKitErrorDomain" && error.code == 102) else { return }
-        page.retryURL = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? webView.url ?? page.retryURL
-        page.failure = error.code == NSURLErrorAppTransportSecurityRequiresSecureConnection
-            ? "This iPhone requires a secure connection. Try the HTTPS address."
-            : "This iPhone couldn’t load the page. Check the connection or VPN and try again."
+        // A provisional failure can leave webView.url pointing at the previous page.
+        let failed = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        if page.submissionHost == nil { page.retryURL = failed ?? page.retryURL ?? webView.url }
+        let host = failed?.host ?? page.submissionHost ?? page.retryURL?.host ?? "this site"
+        page.failure = Self.loadError(error, host: host)
         if webView === web { failure = page.failure }
+    }
+
+    private static func loadError(_ error: NSError, host: String) -> String {
+        // A localized error can include the full URL, including sign-in parameters.
+        let reason: String
+        switch error.domain == NSURLErrorDomain ? error.code : 0 {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            reason = "This iPhone couldn’t find \(host). Check the address or VPN."
+        case NSURLErrorCannotConnectToHost:
+            reason = "This iPhone couldn’t connect to \(host)."
+        case NSURLErrorTimedOut:
+            reason = "The connection to \(host) timed out."
+        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+            reason = "Check your iPhone’s connection and try \(host) again."
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection:
+            reason = "This iPhone requires a secure connection to \(host). Try HTTPS."
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid:
+            reason = "This iPhone couldn’t verify the secure connection to \(host)."
+        default:
+            reason = "This iPhone couldn’t load \(host)."
+        }
+        return "\(reason)\n\(error.domain) \(error.code)"
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

@@ -23,7 +23,7 @@ struct RelayView: View {
                 } else if let failure = browser.failure {
                     VStack(spacing: 16) {
                         Text(failure).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                        if browser.web != nil { Button("Try again", action: browser.reload).buttonStyle(.bordered) }
+                        if browser.web != nil { Button(browser.recoveryAction, action: browser.reload).buttonStyle(.bordered) }
                     }.padding(32)
                 } else if let web = browser.web {
                     RelayCanvas(web: web, options: options)
