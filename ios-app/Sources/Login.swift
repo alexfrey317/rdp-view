@@ -10,6 +10,98 @@ struct Login: Codable {
     var valid: Bool { !host.isEmpty && !username.isEmpty && !password.isEmpty }
 }
 
+struct VpnSettings: Codable, Equatable {
+    var enabled = false
+    var gatewayURL = ""
+    var username = ""
+
+    var normalizedGateway: String {
+        let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains("://") { return trimmed }
+        return "https://\(trimmed)"
+    }
+
+    var displayHost: String {
+        URL(string: normalizedGateway)?.host ?? normalizedGateway
+    }
+
+    var valid: Bool {
+        guard enabled else { return true }
+        guard let url = URL(string: normalizedGateway),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+}
+
+enum VpnCookieCache {
+    struct CachedSession: Equatable {
+        let gatewayURL: String
+        let cookie: String
+    }
+
+    private static let account = "vpn-cookie"
+    private static let maxAge: TimeInterval = 25 * 60
+
+    private struct Entry: Codable {
+        let gatewayURL: String
+        let username: String?
+        let resolvedGatewayURL: String?
+        let cookie: String
+        let savedAt: Date
+    }
+
+    static func load(forGateway gatewayURL: String, username: String) -> CachedSession? {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let data = try? LoginStore.readRaw(account),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data) else {
+            return nil
+        }
+        let savedUser = (entry.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard entry.gatewayURL.lowercased() == gatewayURL.lowercased(),
+              savedUser == cleanUser,
+              Date().timeIntervalSince(entry.savedAt) < maxAge,
+              !entry.cookie.isEmpty else {
+            return nil
+        }
+        let targetGateway = (entry.resolvedGatewayURL?.isEmpty == false)
+            ? entry.resolvedGatewayURL!
+            : entry.gatewayURL
+        return CachedSession(gatewayURL: targetGateway, cookie: entry.cookie)
+    }
+
+    static func hasWarmSession(forGateway gatewayURL: String, username: String) -> Bool {
+        load(forGateway: gatewayURL, username: username) != nil
+    }
+
+    static func save(
+        forGateway gatewayURL: String,
+        username: String,
+        resolvedGateway: String? = nil,
+        cookie: String
+    ) {
+        let resolved = (resolvedGateway?.isEmpty == false) ? resolvedGateway : gatewayURL
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let entry = Entry(
+            gatewayURL: gatewayURL,
+            username: cleanUser,
+            resolvedGatewayURL: resolved,
+            cookie: cookie,
+            savedAt: Date()
+        )
+        if let data = try? JSONEncoder().encode(entry) {
+            try? LoginStore.writeRaw(account, data: data)
+        }
+    }
+
+    static func clear() {
+        try? LoginStore.deleteRaw(account)
+    }
+}
+
 enum LoginStore {
     private static func query(_ account: String = "login") -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -17,7 +109,7 @@ enum LoginStore {
          kSecAttrAccount as String: account]
     }
 
-    private static func read(_ account: String) throws -> Data? {
+    fileprivate static func readRaw(_ account: String) throws -> Data? {
         var item = query(account)
         item[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -29,15 +121,35 @@ enum LoginStore {
         return data
     }
 
+    fileprivate static func writeRaw(_ account: String, data: Data) throws {
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let item = query(account).merging(attributes) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw CocoaError(.fileWriteNoPermission) }
+    }
+
+    fileprivate static func deleteRaw(_ account: String) throws {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+    }
+
     static func load() throws -> Login? {
-        if let data = try read("login") {
+        if let data = try readRaw("login") {
             let login = try JSONDecoder().decode(Login.self, from: data)
             try? removeLegacy()
             return login
         }
         let defaults = UserDefaults.standard
         guard let username = defaults.string(forKey: "rdp_username") else { return nil }
-        guard let data = try read("rdp-password"),
+        guard let data = try readRaw("rdp-password"),
               let password = String(data: data, encoding: .utf8) else {
             try removeLegacy()
             return nil
@@ -54,35 +166,34 @@ enum LoginStore {
     }
 
     static func save(_ login: Login) throws {
-        let attributes: [String: Any] = [
-            kSecValueData as String: try JSONEncoder().encode(login),
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        var status = SecItemUpdate(query() as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            let item = query().merging(attributes) { _, new in new }
-            status = SecItemAdd(item as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else { throw CocoaError(.fileWriteNoPermission) }
+        try writeRaw("login", data: try JSONEncoder().encode(login))
         try? removeLegacy()
+    }
+
+    static func loadVpnSettings() -> VpnSettings {
+        guard let data = try? readRaw("vpn-settings"),
+              let settings = try? JSONDecoder().decode(VpnSettings.self, from: data) else {
+            return VpnSettings()
+        }
+        return settings
+    }
+
+    static func saveVpnSettings(_ settings: VpnSettings) throws {
+        try writeRaw("vpn-settings", data: try JSONEncoder().encode(settings))
     }
 
     private static func removeLegacy() throws {
         for key in ["rdp_username", "rdp_domain", "rdp_host"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
-        try delete("rdp-password")
-    }
-
-    private static func delete(_ account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw CocoaError(.fileWriteNoPermission)
-        }
+        try deleteRaw("rdp-password")
     }
 
     static func forget() throws {
         try removeLegacy()
-        try delete("login")
+        try deleteRaw("login")
+        try deleteRaw("vpn-settings")
+        VpnCookieCache.clear()
+        try VpnVault.clear()
     }
 }

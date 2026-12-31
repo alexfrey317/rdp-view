@@ -21,12 +21,15 @@ targets:
           - "$(SRCROOT)/../ios-core/include"
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/../ios-core/target/aarch64-apple-ios/release"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(SRCROOT)/../ios-core/target/aarch64-apple-ios-sim/release"
         OTHER_LDFLAGS:
           - "-lrdpview_core"
           - "-lresolv"
         ENABLE_BITCODE: NO
         SWIFT_VERSION: "5.0"
     dependencies:
+      - sdk: LocalAuthentication.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: WebKit.framework

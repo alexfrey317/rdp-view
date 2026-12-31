@@ -1,6 +1,8 @@
 # RDPView
 
-Connect the iPhone to the VPN and sign in to the Windows workstation from RDPView. One connection serves both Mosaic and Progress. Tap with two fingers to switch app, reload or disconnect.
+Sign in to a Windows workstation from an iPhone, either over an external VPN or using the built-in userspace AnyConnect / OpenConnect VPN client. One connection serves both Mosaic and Progress. Tap with two fingers to switch app, reload or disconnect.
+
+When Built-in VPN is enabled in RDPView, the app seals the optional VPN password and authenticator TOTP secret on-device with Face ID and the Secure Enclave, signs in to the configured gateway over HTTPS + SAML SSO inside an ephemeral WKWebView, establishes a pure-Rust CSTP tunnel with a userspace `smoltcp` IPv4 stack and in-tunnel DNS resolver, and tunnels RDP directly inside the app without requiring `NEPacketTunnelProvider` or a paid Apple Developer account. Recent VPN sessions are reused across quick reconnects, and disconnecting with "Disconnect & Sign Out VPN" closes the gateway session immediately.
 
 Each app loads in its own WKWebView through the RDP virtual channel, which relays each connection to the app's own server on the workstation: Progress on port 3190 and Mosaic on port 3200. The phone runs the real pages, so nothing here needs to change when either app does. Only the selected page loads at first. Switching opens the other page over the same connection, then both stay loaded.
 

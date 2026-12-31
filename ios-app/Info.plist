@@ -42,5 +42,7 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Unlock saved VPN credentials to connect to your workstation.</string>
 </dict>
 </plist>
