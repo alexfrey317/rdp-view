@@ -40,7 +40,7 @@ enum TOTP {
             let digits = params["digits"].flatMap(Int.init) ?? 6
             guard digits == 6 || digits == 8 else { return nil }
             let period = params["period"].flatMap(Double.init) ?? 30
-            guard period >= 1 else { return nil }
+            guard period.isFinite, period >= 5, period <= 300 else { return nil }
             let algo = Algorithm(rawValue: (params["algorithm"] ?? "SHA1").uppercased()) ?? .sha1
             return Key(secret: secret, digits: digits, period: period, algorithm: algo)
         }
@@ -152,21 +152,38 @@ final class VpnLoginApproval {
     }
 
     var isExpired: Bool { Date() >= expiresAt }
-    var hasTotp: Bool { !isExpired && totpKey != nil }
+    var hasTotp: Bool {
+        if isExpired {
+            invalidate()
+            return false
+        }
+        return totpKey != nil
+    }
 
     func takePassword() -> String? {
-        guard !isExpired, let value = password else { return nil }
+        if isExpired {
+            invalidate()
+            return nil
+        }
+        guard let value = password else { return nil }
         password = nil
         return value
     }
 
     func peekTotpKey() -> TOTP.Key? {
-        guard !isExpired else { return nil }
+        if isExpired {
+            invalidate()
+            return nil
+        }
         return totpKey
     }
 
     func takeTotpKey() -> TOTP.Key? {
-        guard !isExpired, let key = totpKey else { return nil }
+        if isExpired {
+            invalidate()
+            return nil
+        }
+        guard let key = totpKey else { return nil }
         totpKey = nil
         return key
     }

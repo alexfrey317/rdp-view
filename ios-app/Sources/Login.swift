@@ -18,8 +18,17 @@ struct VpnSettings: Codable, Equatable {
     var normalizedGateway: String {
         let trimmed = gatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if trimmed.contains("://") { return trimmed }
+        if let schemeEnd = trimmed.range(of: "://") {
+            let prefix = trimmed[..<schemeEnd.lowerBound]
+            if prefix.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) == nil {
+                return trimmed
+            }
+        }
         return "https://\(trimmed)"
+    }
+
+    var canonicalGateway: String {
+        VpnCookieCache.canonicalGatewayKey(normalizedGateway)
     }
 
     var displayHost: String {
@@ -54,14 +63,31 @@ enum VpnCookieCache {
         let savedAt: Date
     }
 
+    /// Lowercases scheme and host only while preserving case-sensitive gateway paths and queries.
+    static func canonicalGatewayKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed) else { return trimmed }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        if comps.scheme == "https" && comps.port == 443 {
+            comps.port = nil
+        }
+        if comps.path.isEmpty {
+            comps.path = "/"
+        }
+        comps.fragment = nil
+        return comps.string ?? trimmed
+    }
+
     static func load(forGateway gatewayURL: String, username: String) -> CachedSession? {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wantedKey = canonicalGatewayKey(gatewayURL)
         guard let data = try? LoginStore.readRaw(account),
               let entry = try? JSONDecoder().decode(Entry.self, from: data) else {
             return nil
         }
         let savedUser = (entry.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard entry.gatewayURL.lowercased() == gatewayURL.lowercased(),
+        guard canonicalGatewayKey(entry.gatewayURL) == wantedKey,
               savedUser == cleanUser,
               Date().timeIntervalSince(entry.savedAt) < maxAge,
               !entry.cookie.isEmpty else {
@@ -83,10 +109,11 @@ enum VpnCookieCache {
         resolvedGateway: String? = nil,
         cookie: String
     ) {
+        let key = canonicalGatewayKey(gatewayURL)
         let resolved = (resolvedGateway?.isEmpty == false) ? resolvedGateway : gatewayURL
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let entry = Entry(
-            gatewayURL: gatewayURL,
+            gatewayURL: key,
             username: cleanUser,
             resolvedGatewayURL: resolved,
             cookie: cookie,

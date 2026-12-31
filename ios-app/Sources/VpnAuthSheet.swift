@@ -75,13 +75,21 @@ struct ConnectionSettingsSheet: View {
         self._draftVpn = State(initialValue: vpn.wrappedValue)
     }
 
+    private var usernameChanged: Bool {
+        draftVpn.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            != vpn.username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     private var totpStatus: (valid: Bool, text: String)? {
         let trimmed = totpSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let parsed = TOTP.parse(trimmed) {
-            return (true, "Valid \(parsed.digits)-digit authenticator key")
+        guard let parsed = TOTP.parse(trimmed) else {
+            return (false, "Invalid Base32 key or otpauth://totp/ URI")
         }
-        return (false, "Invalid Base32 key or otpauth://totp/ URI")
+        if vpnPassword.isEmpty && (!VpnVault.hasCredentials || usernameChanged) {
+            return (false, "Enter a VPN password to save an authenticator secret")
+        }
+        return (true, "Valid \(parsed.digits)-digit authenticator key")
     }
 
     private var canSave: Bool {
@@ -122,10 +130,17 @@ struct ConnectionSettingsSheet: View {
                             .keyboardType(.emailAddress)
                             .textContentType(.username)
                         SecureField(
-                            VpnVault.hasCredentials ? "VPN Password (saved — leave blank to keep)" : "VPN Password",
+                            VpnVault.hasCredentials && !usernameChanged
+                                ? "VPN Password (saved — leave blank to keep)"
+                                : "VPN Password",
                             text: $vpnPassword
                         )
                         .textContentType(.password)
+                        if usernameChanged && VpnVault.hasCredentials && vpnPassword.isEmpty {
+                            Text("Changing the VPN username will clear saved \(VpnVault.biometryLabel) credentials unless you enter a new password.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                         if !removeTotp {
                             SecureField(
                                 VpnVault.hasTotp ? "Authenticator Secret (saved — leave blank to keep)" : "Authenticator Secret (optional)",

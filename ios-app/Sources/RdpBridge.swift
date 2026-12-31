@@ -342,7 +342,11 @@ final class RdpBridge: ObservableObject {
                 self.authTask = nil
 
                 try Task.checkCancellation()
-                if attempt.persistVpnSession {
+                // Only cache VPN sessions whose identity was verified by automated sign-in,
+                // so a manual sign-in as a different user cannot poison the configured account's cache.
+                let cacheThisSession = attempt.persistVpnSession && !session.usedInteractiveLogin
+                self.persistVpnSession = cacheThisSession
+                if cacheThisSession {
                     VpnCookieCache.save(
                         forGateway: configuredGateway,
                         username: vpnUser,

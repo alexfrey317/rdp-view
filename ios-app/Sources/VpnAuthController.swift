@@ -1,6 +1,12 @@
 import Foundation
 import WebKit
 
+struct VpnGatewayCookie: Codable {
+    let host: String
+    let name: String
+    let value: String
+}
+
 struct VpnSsoChallenge: Decodable {
     let ok: Bool
     let error: String?
@@ -13,6 +19,7 @@ struct VpnSsoChallenge: Decodable {
     let error_cookie_name: String?
     let sso_input_name: String?
     let group_select: String?
+    let cookies: [VpnGatewayCookie]?
 }
 
 struct VpnSsoFinishResult: Decodable {
@@ -25,6 +32,7 @@ struct VpnSsoFinishResult: Decodable {
 struct VpnAuthSession: Equatable {
     let cookie: String
     let gatewayURL: String
+    let usedInteractiveLogin: Bool
 }
 
 enum VpnAuthError: LocalizedError {
@@ -116,7 +124,12 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
         onStatus("Finalizing VPN session…")
         onMfaCode(nil)
-        return try await Self.finishSso(challenge: challenge, ssoToken: ssoToken)
+        let interactive = isInteractive || approval == nil
+        return try await Self.finishSso(
+            challenge: challenge,
+            ssoToken: ssoToken,
+            usedInteractiveLogin: interactive
+        )
     }
 
     func cancel() {
@@ -124,10 +137,11 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         finishWebAuth(with: .failure(VpnAuthError.cancelled))
     }
 
-    /// Hands control over to the interactive SAML sheet and halts JS auto-fill so it
-    /// cannot fight user input or abort the sheet on a mistyped password/code.
+    /// Hands control over to the interactive SAML sheet, clears unlocked secrets, and halts
+    /// JS auto-fill so it cannot fight user input or abort the sheet on a mistyped password/code.
     func enterInteractiveMode() {
         isInteractive = true
+        approval?.invalidate()
         fallbackTimer?.invalidate()
         fallbackTimer = nil
         onMfaCode(nil)
@@ -152,20 +166,35 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         }.value
     }
 
-    private static func finishSso(challenge: VpnSsoChallenge, ssoToken: String) async throws -> VpnAuthSession {
+    private static func finishSso(
+        challenge: VpnSsoChallenge,
+        ssoToken: String,
+        usedInteractiveLogin: Bool
+    ) async throws -> VpnAuthSession {
         let gw = challenge.gateway_url ?? ""
         let action = challenge.action_path ?? "/"
         let opaque = challenge.opaque_xml ?? ""
         let inputName = challenge.sso_input_name ?? "sso-token"
         let group = challenge.group_select ?? ""
+        let cookiesJSON: String
+        if let cookies = challenge.cookies, !cookies.isEmpty,
+           let encoded = try? JSONEncoder().encode(cookies),
+           let str = String(data: encoded, encoding: .utf8) {
+            cookiesJSON = str
+        } else {
+            cookiesJSON = ""
+        }
         return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let rawPtr: UnsafeMutablePointer<CChar>? = gw.withCString { gwC in
                 action.withCString { actC in
                     opaque.withCString { opC in
                         inputName.withCString { inC in
                             ssoToken.withCString { tokC in
                                 group.withCString { grpC in
-                                    rdpview_vpn_sso_finish(gwC, actC, opC, inC, tokC, grpC)
+                                    cookiesJSON.withCString { ckC in
+                                        rdpview_vpn_sso_finish(gwC, actC, opC, inC, tokC, grpC, ckC)
+                                    }
                                 }
                             }
                         }
@@ -174,13 +203,18 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
             }
             guard let rawPtr else { throw VpnAuthError.failed("Empty response finalizing VPN session.") }
             defer { rdpview_free_string(rawPtr) }
+            try Task.checkCancellation()
             let json = String(cString: rawPtr)
             let decoded = try JSONDecoder().decode(VpnSsoFinishResult.self, from: Data(json.utf8))
             guard decoded.ok, let cookie = decoded.cookie, !cookie.isEmpty else {
                 throw VpnAuthError.failed(decoded.error ?? "VPN session exchange failed.")
             }
             let resolvedGateway = (decoded.gateway_url?.isEmpty == false) ? decoded.gateway_url! : gw
-            return VpnAuthSession(cookie: cookie, gatewayURL: resolvedGateway)
+            return VpnAuthSession(
+                cookie: cookie,
+                gatewayURL: resolvedGateway,
+                usedInteractiveLogin: usedInteractiveLogin
+            )
         }.value
     }
 
@@ -284,6 +318,8 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
                 if let k = pair.key as? String, let v = pair.value as? String { acc[k] = v }
             }
             for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
+                let cookieHost = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                guard cookieHost == host else { continue }
                 if cookie.name == tokenName && !cookie.value.isEmpty {
                     decisionHandler(.allow)
                     finishWebAuth(with: .success(cookie.value))
@@ -334,11 +370,10 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
             Task { @MainActor in
                 guard let self, self.continuation != nil else { return }
                 for cookie in cookies {
+                    // Require an exact gateway host match so sibling subdomains cannot forge
+                    // parent-domain token or error cookies.
                     let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-                    let matchesGateway = self.allowedCookieHosts.contains { host in
-                        domain == host || host.hasSuffix(".\(domain)")
-                    }
-                    guard matchesGateway else { continue }
+                    guard self.allowedCookieHosts.contains(domain) else { continue }
                     if cookie.name == tokenName && !cookie.value.isEmpty {
                         self.finishWebAuth(with: .success(cookie.value))
                         return
@@ -447,7 +482,8 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
                 in: view,
                 inputSelector: "input[type=\"password\"][name=\"passwd\"]",
                 value: password,
-                buttonSelector: "#idSIButton9"
+                buttonSelector: "#idSIButton9",
+                expectedDisplayName: username
             )
             return
         }
@@ -518,11 +554,25 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func fillAndClick(in view: WKWebView, inputSelector: String, value: String, buttonSelector: String) {
+    private static let entraOrigin = "https://login.microsoftonline.com"
+
+    private func fillAndClick(
+        in view: WKWebView,
+        inputSelector: String,
+        value: String,
+        buttonSelector: String,
+        expectedDisplayName: String = ""
+    ) {
         let js = """
-        (function(sel, val, btnSel) {
+        (function(expectedOrigin, sel, val, btnSel, expectedDisplayName) {
+            if (window.location.origin !== expectedOrigin) return false;
             var el = document.querySelector(sel);
             if (!el) return false;
+            if (expectedDisplayName) {
+                var dn = document.querySelector('#displayName');
+                var shown = dn ? (dn.innerText || dn.textContent || '').trim().toLowerCase() : '';
+                if (shown && shown !== expectedDisplayName.toLowerCase()) return false;
+            }
             var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
             if (setter) { setter.call(el, val); } else { el.value = val; }
             el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -530,15 +580,22 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
             if (window.__rdpviewFillTimer) { clearTimeout(window.__rdpviewFillTimer); }
             window.__rdpviewFillTimer = setTimeout(function() {
                 window.__rdpviewFillTimer = 0;
+                if (window.location.origin !== expectedOrigin) return;
                 var btn = document.querySelector(btnSel);
                 if (btn) btn.click();
             }, 120);
             return true;
-        })(sel, val, btnSel);
+        })(expectedOrigin, sel, val, btnSel, expectedDisplayName);
         """
         view.callAsyncJavaScript(
             js,
-            arguments: ["sel": inputSelector, "val": value, "btnSel": buttonSelector],
+            arguments: [
+                "expectedOrigin": Self.entraOrigin,
+                "sel": inputSelector,
+                "val": value,
+                "btnSel": buttonSelector,
+                "expectedDisplayName": expectedDisplayName,
+            ],
             in: nil,
             in: .defaultClient
         ) { _ in }
@@ -546,12 +603,18 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
     private func clickElement(in view: WKWebView, selector: String) {
         let js = """
-        (function(sel) {
+        (function(expectedOrigin, sel) {
+            if (window.location.origin !== expectedOrigin) return false;
             var el = document.querySelector(sel);
             if (el) { el.click(); return true; }
             return false;
-        })(sel);
+        })(expectedOrigin, sel);
         """
-        view.callAsyncJavaScript(js, arguments: ["sel": selector], in: nil, in: .defaultClient) { _ in }
+        view.callAsyncJavaScript(
+            js,
+            arguments: ["expectedOrigin": Self.entraOrigin, "sel": selector],
+            in: nil,
+            in: .defaultClient
+        ) { _ in }
     }
 }

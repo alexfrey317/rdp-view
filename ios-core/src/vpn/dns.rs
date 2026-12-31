@@ -107,14 +107,27 @@ pub fn parse_a_response(
 
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    if qdcount == 0 {
+        return Err("DNS response missing echoed question".to_string());
+    }
 
+    let expected_qname = queried_name.trim_end_matches('.');
+    let mut matched_question = false;
     let mut pos = 12;
     for _ in 0..qdcount {
-        let (_, next) = decode_name(packet, pos)?;
-        pos = next + 4;
-        if pos > packet.len() {
+        let (qname, next) = decode_name(packet, pos)?;
+        if next + 4 > packet.len() {
             return Err("truncated DNS question section".to_string());
         }
+        let qtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let qclass = u16::from_be_bytes([packet[next + 2], packet[next + 3]]);
+        if qname.eq_ignore_ascii_case(expected_qname) && qtype == 1 && qclass == 1 {
+            matched_question = true;
+        }
+        pos = next + 4;
+    }
+    if !matched_question {
+        return Err("DNS response question does not match query".to_string());
     }
 
     let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
@@ -288,6 +301,17 @@ mod tests {
         let resp = [0x00, 0x42, 0x83, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
         let err = parse_a_response(0x0042, "host.example", &resp).unwrap_err();
         assert!(err.contains("truncated"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_mismatched_question_in_dns_reply() {
+        let mut resp = build_a_query(0x5555, "other.corp.example").unwrap();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 1;
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]);
+        let err = parse_a_response(0x5555, "target.corp.example", &resp).unwrap_err();
+        assert!(err.contains("question"), "unexpected error: {err}");
     }
 
     #[test]

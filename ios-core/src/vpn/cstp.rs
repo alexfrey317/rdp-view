@@ -1,7 +1,9 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
 use super::auth::USER_AGENT;
 use super::http::{BufferedStream, is_tls_unclean_eof, parse_response_head, write_http_request};
@@ -321,6 +323,7 @@ impl<R: AsyncRead + Unpin> CstpFrameReader<R> {
     }
 }
 
+#[cfg(test)]
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     pkt_type: u8,

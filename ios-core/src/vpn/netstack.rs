@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 
 use super::cstp::{
     AC_PKT_DATA, AC_PKT_DPD_OUT, AC_PKT_DPD_RESP, AC_PKT_KEEPALIVE, CstpChannel, CstpConfig,
-    CstpFrameReader, CstpPacket, encode_bye, encode_frame, write_frame,
+    CstpFrameReader, CstpPacket, encode_bye, encode_frame,
 };
 use super::dns::{DnsReply, build_a_query, candidate_names, parse_a_response};
 use crate::session::{ConnectedStream, SessionHandle};
@@ -200,7 +200,10 @@ where
             {
                 Ok(ip) => ip,
                 Err(e) => {
-                    if bg_handle.is_stopped() {
+                    if bg_handle.is_stopped()
+                        && !e.contains("timed out writing")
+                        && !e.contains("CSTP write")
+                    {
                         send_bye_if_needed(&mut cstp_writer, &bg_handle).await;
                     }
                     let _ = ready_tx.send(Err(e));
@@ -234,7 +237,10 @@ where
         let deadline = tokio::time::Instant::now() + TCP_CONNECT_TIMEOUT;
         loop {
             iface.poll(smol_now(epoch), &mut device, &mut sockets);
-            if let Err(e) = flush_device_tx(&mut device, &mut cstp_writer).await {
+            if let Err(e) = flush_device_tx(&mut device, &mut cstp_writer, &bg_handle).await {
+                if bg_handle.is_stopped() && e == "disconnected" {
+                    send_bye_if_needed(&mut cstp_writer, &bg_handle).await;
+                }
                 let _ = ready_tx.send(Err(e));
                 return;
             }
@@ -271,7 +277,10 @@ where
                 res = cstp_reader.next_packet() => {
                     match res {
                         Ok(pkt) => {
-                            if let Err(e) = handle_inbound_cstp(pkt, &mut device, &mut cstp_writer).await {
+                            if let Err(e) = handle_inbound_cstp(pkt, &mut device, &mut cstp_writer, &bg_handle).await {
+                                if bg_handle.is_stopped() && e == "disconnected" {
+                                    send_bye_if_needed(&mut cstp_writer, &bg_handle).await;
+                                }
                                 let _ = ready_tx.send(Err(e));
                                 return;
                             }
@@ -372,18 +381,21 @@ where
                         .map_err(|e| format!("DNS send failed: {e}"))?;
                 }
                 iface.poll(smol_now(epoch), device, sockets);
-                flush_device_tx(device, cstp_writer).await?;
+                flush_device_tx(device, cstp_writer, handle).await?;
 
                 let deadline = tokio::time::Instant::now() + DNS_ATTEMPT_TIMEOUT;
                 loop {
                     iface.poll(smol_now(epoch), device, sockets);
-                    flush_device_tx(device, cstp_writer).await?;
+                    flush_device_tx(device, cstp_writer, handle).await?;
 
                     let mut got_packet = None;
                     {
                         let sock = sockets.get_mut::<UdpSocket>(udp_handle);
                         while sock.can_recv() {
-                            if let Ok((n, _meta)) = sock.recv_slice(&mut recv_buf) {
+                            if let Ok((n, meta)) = sock.recv_slice(&mut recv_buf) {
+                                if meta.endpoint != dst {
+                                    continue;
+                                }
                                 got_packet = Some(recv_buf[..n].to_vec());
                                 break;
                             }
@@ -421,7 +433,7 @@ where
 
                     tokio::select! {
                         res = cstp_reader.next_packet() => {
-                            if let Err(e) = handle_inbound_cstp(res?, device, cstp_writer).await {
+                            if let Err(e) = handle_inbound_cstp(res?, device, cstp_writer, handle).await {
                                 sockets.remove(udp_handle);
                                 return Err(e);
                             }
@@ -441,6 +453,64 @@ where
     Err(last_err)
 }
 
+const SETUP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SETUP_STOP_FINISH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+async fn write_frame_cancellable<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pkt_type: u8,
+    payload: &[u8],
+    handle: &SessionHandle,
+) -> Result<(), String> {
+    if handle.is_stopped() {
+        return Err("disconnected".to_string());
+    }
+    let buf = encode_frame(pkt_type, payload)?;
+    let deadline = tokio::time::Instant::now() + SETUP_WRITE_TIMEOUT;
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let wrote = if offset == 0 {
+            tokio::select! {
+                biased;
+                () = handle.stopped_notified() => return Err("disconnected".to_string()),
+                res = tokio::time::timeout_at(deadline, writer.write(&buf[offset..])) => {
+                    res.map_err(|_| "timed out writing VPN setup packet".to_string())?
+                        .map_err(|e| format!("CSTP write failed: {e}"))?
+                }
+            }
+        } else {
+            // Once bytes of a frame are on the wire, finish this frame (bounded by the
+            // shutdown timeout) so a subsequent CSTP BYE stays frame-aligned.
+            let finish_deadline = if handle.is_stopped() {
+                deadline.min(tokio::time::Instant::now() + SETUP_STOP_FINISH_TIMEOUT)
+            } else {
+                deadline
+            };
+            tokio::time::timeout_at(finish_deadline, writer.write(&buf[offset..]))
+                .await
+                .map_err(|_| "timed out writing VPN setup packet".to_string())?
+                .map_err(|e| format!("CSTP write failed: {e}"))?
+        };
+        if wrote == 0 {
+            return Err("CSTP write closed unexpectedly".to_string());
+        }
+        offset += wrote;
+    }
+    let flush_deadline = if handle.is_stopped() {
+        deadline.min(tokio::time::Instant::now() + SETUP_STOP_FINISH_TIMEOUT)
+    } else {
+        deadline
+    };
+    tokio::time::timeout_at(flush_deadline, writer.flush())
+        .await
+        .map_err(|_| "timed out writing VPN setup packet".to_string())?
+        .map_err(|e| format!("CSTP flush failed: {e}"))?;
+    if handle.is_stopped() {
+        return Err("disconnected".to_string());
+    }
+    Ok(())
+}
+
 async fn send_bye_if_needed<W: AsyncWrite + Unpin>(cstp_writer: &mut W, handle: &SessionHandle) {
     if handle.should_send_vpn_bye() {
         let bye = encode_bye("User disconnected");
@@ -455,9 +525,10 @@ async fn send_bye_if_needed<W: AsyncWrite + Unpin>(cstp_writer: &mut W, handle: 
 async fn flush_device_tx<W: AsyncWrite + Unpin>(
     device: &mut ChannelDevice,
     writer: &mut W,
+    handle: &SessionHandle,
 ) -> Result<(), String> {
     while let Some(pkt) = device.pop_tx() {
-        write_frame(writer, AC_PKT_DATA, &pkt).await?;
+        write_frame_cancellable(writer, AC_PKT_DATA, &pkt, handle).await?;
     }
     Ok(())
 }
@@ -466,13 +537,16 @@ async fn handle_inbound_cstp<W: AsyncWrite + Unpin>(
     pkt: Option<CstpPacket>,
     device: &mut ChannelDevice,
     writer: &mut W,
+    handle: &SessionHandle,
 ) -> Result<(), String> {
     match pkt {
         Some(CstpPacket::Data(ip_pkt)) => {
             device.push_rx(ip_pkt);
             Ok(())
         }
-        Some(CstpPacket::DpdReq(payload)) => write_frame(writer, AC_PKT_DPD_RESP, &payload).await,
+        Some(CstpPacket::DpdReq(payload)) => {
+            write_frame_cancellable(writer, AC_PKT_DPD_RESP, &payload, handle).await
+        }
         Some(CstpPacket::DpdResp(_)) | Some(CstpPacket::Keepalive) => Ok(()),
         Some(CstpPacket::Disconnect(reason)) => {
             if reason.is_empty() {
@@ -767,6 +841,7 @@ async fn drive_tunnel<R, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpn::cstp::write_frame;
     use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 
     /// Full in-memory end-to-end test:

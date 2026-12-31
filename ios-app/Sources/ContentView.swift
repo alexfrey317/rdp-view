@@ -473,10 +473,13 @@ struct ContentView: View {
     private var setupTotpFeedback: (valid: Bool, text: String)? {
         let trimmed = setupTotpSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let key = TOTP.parse(trimmed) {
-            return (true, "Valid \(key.digits)-digit TOTP key")
+        guard let key = TOTP.parse(trimmed) else {
+            return (false, "Invalid Base32 key or otpauth://totp/ URI")
         }
-        return (false, "Invalid Base32 key or otpauth://totp/ URI")
+        if setupVpnPassword.isEmpty {
+            return (false, "Enter a VPN password above to enable authenticator auto-fill")
+        }
+        return (true, "Valid \(key.digits)-digit TOTP key")
     }
 
     // MARK: - Stepped Connection Timeline
@@ -821,25 +824,26 @@ struct ContentView: View {
         _ removeTotp: Bool
     ) async throws {
         let usernameChanged = newVpn.username.lowercased() != vpn.username.lowercased()
-        let gatewayChanged = newVpn.normalizedGateway.lowercased() != vpn.normalizedGateway.lowercased()
+        let gatewayChanged = newVpn.canonicalGateway != vpn.canonicalGateway
             || usernameChanged
             || !newVpn.enabled
         let cleanTotp = newTotpSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let vaultDirty = !newVpnPassword.isEmpty
-            || !cleanTotp.isEmpty
-            || removeTotp
-            || (usernameChanged && VpnVault.hasCredentials)
 
-        if newVpn.enabled && vaultDirty {
-            bridge.isAuthenticatingBiometrics = true
-            defer { bridge.isAuthenticatingBiometrics = false }
-            try await VpnVault.update(
-                previousAccount: vpn.username,
-                newAccount: newVpn.username,
-                newPassword: newVpnPassword,
-                newTotpSecret: cleanTotp,
-                removeTotp: removeTotp
-            )
+        if newVpn.enabled {
+            if usernameChanged && newVpnPassword.isEmpty {
+                // Never silently rebind an earlier account's sealed credentials to a new username.
+                try VpnVault.clear()
+            } else if !newVpnPassword.isEmpty || !cleanTotp.isEmpty || removeTotp {
+                bridge.isAuthenticatingBiometrics = true
+                defer { bridge.isAuthenticatingBiometrics = false }
+                try await VpnVault.update(
+                    previousAccount: vpn.username,
+                    newAccount: newVpn.username,
+                    newPassword: newVpnPassword,
+                    newTotpSecret: cleanTotp,
+                    removeTotp: removeTotp
+                )
+            }
         }
         if gatewayChanged {
             VpnCookieCache.clear()

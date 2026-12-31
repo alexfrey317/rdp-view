@@ -369,6 +369,21 @@ mod tests {
             r#"<opaque is-for="sg"><tg>SAML</tg></opaque>"#
         );
 
+        // Cross-origin form action must be rejected before sending the SSO token.
+        let cross_err = auth::finish_sso(
+            &gw,
+            "https://evil.example.test/steal",
+            &challenge.opaque_xml,
+            &challenge.sso_input_name,
+            "saml-tok-999",
+            challenge.group_select.as_deref(),
+            &challenge.cookies,
+            client_cfg.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(cross_err.contains("cross-origin"), "unexpected error: {cross_err}");
+
         let session = auth::finish_sso(
             &gw,
             &challenge.action_path,
@@ -376,6 +391,7 @@ mod tests {
             &challenge.sso_input_name,
             "saml-tok-999",
             challenge.group_select.as_deref(),
+            &challenge.cookies,
             client_cfg,
         )
         .await

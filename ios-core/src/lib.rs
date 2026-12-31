@@ -251,6 +251,7 @@ pub unsafe extern "C" fn rdpview_vpn_sso_finish(
     sso_input_name: *const c_char,
     sso_token: *const c_char,
     group_select: *const c_char,
+    cookies_json: *const c_char,
 ) -> *mut c_char {
     let raw_url = cstr_to_string(gateway_url);
     let action_path = cstr_to_string(action_path);
@@ -259,6 +260,12 @@ pub unsafe extern "C" fn rdpview_vpn_sso_finish(
     let sso_token = cstr_to_string(sso_token);
     let group_select = cstr_to_string(group_select);
     let group_opt = (!group_select.is_empty()).then_some(group_select.as_str());
+    let raw_cookies = cstr_to_string(cookies_json);
+    let initial_cookies: Vec<vpn::auth::GatewayCookie> = if raw_cookies.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&raw_cookies).unwrap_or_default()
+    };
 
     let res = (|| {
         let gw = GatewayUrl::parse(&raw_url)?;
@@ -270,6 +277,7 @@ pub unsafe extern "C" fn rdpview_vpn_sso_finish(
             &sso_input_name,
             &sso_token,
             group_opt,
+            &initial_cookies,
             tls,
         ))
     })();

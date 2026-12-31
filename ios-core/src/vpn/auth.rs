@@ -20,6 +20,13 @@ pub struct SsoSession {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatewayCookie {
+    pub host: String,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SsoChallenge {
     pub gateway_url: String,
     pub action_path: String,
@@ -30,6 +37,8 @@ pub struct SsoChallenge {
     pub error_cookie_name: String,
     pub sso_input_name: String,
     pub group_select: Option<String>,
+    #[serde(default)]
+    pub cookies: Vec<GatewayCookie>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -339,9 +348,15 @@ pub async fn begin_sso(
     gateway: &GatewayUrl,
     tls_config: Arc<ClientConfig>,
 ) -> Result<SsoChallenge, String> {
-    let (mut current_gw, resp) =
-        post_xml_with_redirects(gateway, &build_init_xml(&gateway.full_url(), false), &tls_config)
-            .await?;
+    let mut cookies: Vec<GatewayCookie> = Vec::new();
+    let (mut current_gw, resp) = post_xml_with_redirects(
+        gateway,
+        &build_init_xml(&gateway.full_url(), false),
+        &tls_config,
+        &mut cookies,
+        true,
+    )
+    .await?;
 
     let body_str = String::from_utf8_lossy(&resp.body);
     let mut parsed = parse_config_auth(&body_str)?;
@@ -352,7 +367,8 @@ pub async fn begin_sso(
     {
         let retry_xml = build_init_xml(&current_gw.full_url(), true);
         let (next_gw, retry_resp) =
-            post_xml_with_redirects(&current_gw, &retry_xml, &tls_config).await?;
+            post_xml_with_redirects(&current_gw, &retry_xml, &tls_config, &mut cookies, true)
+                .await?;
         current_gw = next_gw;
         let retry_str = String::from_utf8_lossy(&retry_resp.body);
         parsed = parse_config_auth(&retry_str)?;
@@ -412,9 +428,11 @@ pub async fn begin_sso(
             .group_select_default
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        cookies,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn finish_sso(
     gateway: &GatewayUrl,
     action_path: &str,
@@ -422,6 +440,7 @@ pub async fn finish_sso(
     sso_input_name: &str,
     sso_token: &str,
     group_select: Option<&str>,
+    initial_cookies: &[GatewayCookie],
     tls_config: Arc<ClientConfig>,
 ) -> Result<SsoSession, String> {
     let target = if action_path.trim().is_empty() {
@@ -429,8 +448,13 @@ pub async fn finish_sso(
     } else {
         gateway.resolve_redirect(action_path)?
     };
+    if !same_origin(gateway, &target) {
+        return Err("refusing cross-origin VPN SSO token submission".to_string());
+    }
     let body = build_auth_reply_xml(opaque_xml, sso_input_name, sso_token, group_select)?;
-    let (final_gw, resp) = post_xml_with_redirects(&target, &body, &tls_config).await?;
+    let mut cookies = initial_cookies.to_vec();
+    let (final_gw, resp) =
+        post_xml_with_redirects(&target, &body, &tls_config, &mut cookies, false).await?;
     let body_str = String::from_utf8_lossy(&resp.body);
     let parsed = parse_config_auth(&body_str)?;
 
@@ -460,14 +484,18 @@ pub async fn finish_sso(
     ))
 }
 
+fn same_origin(a: &GatewayUrl, b: &GatewayUrl) -> bool {
+    a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+}
+
 async fn post_xml_with_redirects(
     initial: &GatewayUrl,
     xml_body: &str,
     tls_config: &Arc<ClientConfig>,
+    cookies: &mut Vec<GatewayCookie>,
+    allow_cross_host_redirect: bool,
 ) -> Result<(GatewayUrl, HttpResponse), String> {
     let mut current = initial.clone();
-    // Host-scoped cookies retained across redirect hops on sticky-cookie VPN VIPs.
-    let mut cookies: Vec<(String, String, String)> = Vec::new();
     for _ in 0..=MAX_REDIRECTS {
         let tls = connect_tls_stream(&current, tls_config.clone()).await?;
         let mut stream = BufferedStream::new(tls);
@@ -476,8 +504,8 @@ async fn post_xml_with_redirects(
         let host_key = host_hdr.to_ascii_lowercase();
         let cookie_hdr: String = cookies
             .iter()
-            .filter(|(h, _, _)| *h == host_key)
-            .map(|(_, k, v)| format!("{k}={v}"))
+            .filter(|c| c.host.eq_ignore_ascii_case(&host_key))
+            .map(|c| format!("{}={}", c.name, c.value))
             .collect::<Vec<_>>()
             .join("; ");
         let mut headers = vec![
@@ -514,9 +542,13 @@ async fn post_xml_with_redirects(
                 let k = k.trim();
                 let v = v.trim();
                 if !k.is_empty() {
-                    cookies.retain(|(h, existing_k, _)| !(*h == host_key && existing_k == k));
+                    cookies.retain(|c| !(c.host.eq_ignore_ascii_case(&host_key) && c.name == k));
                     if !v.is_empty() {
-                        cookies.push((host_key.clone(), k.to_string(), v.to_string()));
+                        cookies.push(GatewayCookie {
+                            host: host_key.clone(),
+                            name: k.to_string(),
+                            value: v.to_string(),
+                        });
                     }
                 }
             }
@@ -529,7 +561,11 @@ async fn post_xml_with_redirects(
                     resp.head.status
                 ));
             };
-            current = current.resolve_redirect(loc)?;
+            let next = current.resolve_redirect(loc)?;
+            if !allow_cross_host_redirect && !same_origin(&current, &next) {
+                return Err("refusing cross-origin redirect during VPN SSO token exchange".to_string());
+            }
+            current = next;
             continue;
         }
         if resp.head.status != 200 {

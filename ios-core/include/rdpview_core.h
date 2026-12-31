@@ -38,7 +38,8 @@ char *rdpview_vpn_sso_finish(
     const char *opaque_xml,
     const char *sso_input_name,
     const char *sso_token,
-    const char *group_select
+    const char *group_select,
+    const char *cookies_json
 );
 
 #endif
