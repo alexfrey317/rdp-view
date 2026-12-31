@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize, ServerName};
@@ -11,7 +13,7 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_svc::ChannelFlags;
 use ironrdp_tokio::{FramedWrite, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
@@ -27,6 +29,46 @@ pub struct ConnectParams {
     pub domain: Option<String>,
 }
 
+pub struct ConnectedStream<S> {
+    pub stream: S,
+    pub client_addr: SocketAddr,
+}
+
+pub trait RdpTransport {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static;
+
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        handle: &Arc<SessionHandle>,
+    ) -> impl Future<Output = Result<ConnectedStream<Self::Stream>, String>> + Send;
+}
+
+pub struct DirectTcpTransport;
+
+impl RdpTransport for DirectTcpTransport {
+    type Stream = TcpStream;
+
+    async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        handle: &Arc<SessionHandle>,
+    ) -> Result<ConnectedStream<TcpStream>, String> {
+        handle.set_status("connecting tcp");
+        let tcp = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("tcp connect: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let client_addr = tcp.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+        Ok(ConnectedStream {
+            stream: tcp,
+            client_addr,
+        })
+    }
+}
+
 // Mosaic, the app for the agents that run on the workstation.
 const MOSAIC: u16 = 3200;
 const PROGRESS: u16 = 3190;
@@ -37,16 +79,21 @@ pub struct SessionHandle {
     local_port: AtomicU16,
     status: Mutex<String>,
     status_changed: Option<extern "C" fn()>,
-    stopped: tokio::sync::Notify,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    _stop_rx: tokio::sync::watch::Receiver<bool>,
+    send_vpn_bye: AtomicBool,
 }
 
 impl SessionHandle {
     pub fn new(status_changed: Option<extern "C" fn()>) -> Arc<Self> {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             local_port: AtomicU16::new(0),
             status: Mutex::new("connecting".to_string()),
             status_changed,
-            stopped: tokio::sync::Notify::new(),
+            stop_tx,
+            _stop_rx: stop_rx,
+            send_vpn_bye: AtomicBool::new(true),
         })
     }
 
@@ -67,8 +114,27 @@ impl SessionHandle {
         self.local_port.load(Ordering::SeqCst)
     }
 
+    pub fn is_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
+    pub fn should_send_vpn_bye(&self) -> bool {
+        self.send_vpn_bye.load(Ordering::SeqCst)
+    }
+
+    pub async fn stopped_notified(&self) {
+        let mut rx = self.stop_tx.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
+    }
+
     pub fn stop(&self) {
-        self.stopped.notify_one();
+        self.send_vpn_bye.store(true, Ordering::SeqCst);
+        self.stop_tx.send_replace(true);
+    }
+
+    pub fn stop_keep_vpn(&self) {
+        self.send_vpn_bye.store(false, Ordering::SeqCst);
+        self.stop_tx.send_replace(true);
     }
 }
 
@@ -229,10 +295,19 @@ fn open_stream(
 }
 
 pub async fn run_session(params: ConnectParams, handle: Arc<SessionHandle>) {
+    run_session_with_transport(params, DirectTcpTransport, MOSAIC, handle).await;
+}
+
+pub async fn run_session_with_transport<T: RdpTransport>(
+    params: ConnectParams,
+    transport: T,
+    mosaic_port: u16,
+    handle: Arc<SessionHandle>,
+) {
     let result = tokio::select! {
         biased;
-        _ = handle.stopped.notified() => Ok(()),
-        outcome = run_session_inner(params, handle.clone()) => outcome,
+        () = handle.stopped_notified() => Ok(()),
+        outcome = run_session_inner(params, transport, mosaic_port, handle.clone()) => outcome,
     };
     if let Err(e) = result {
         handle.set_status(format!("error: {e}"));
@@ -275,12 +350,14 @@ fn suppress_only_when_negotiated() {
     assert!(frame.ends_with(&[0x23, 0, 0, 0, 0, 0, 0, 0]));
 }
 
-async fn run_session_inner(
+async fn run_session_inner<T: RdpTransport>(
     params: ConnectParams,
+    transport: T,
+    mosaic_port: u16,
     handle: Arc<SessionHandle>,
 ) -> Result<(), String> {
     // Mosaic only answers requests whose Host is its own port, so mirror that port here.
-    let mosaic = bind(MOSAIC).await?;
+    let mosaic = bind(mosaic_port).await?;
     let progress = bind(0).await?;
     let port = progress
         .local_addr()
@@ -288,12 +365,10 @@ async fn run_session_inner(
         .port();
     handle.local_port.store(port, Ordering::SeqCst);
 
-    handle.set_status("connecting tcp");
-    let tcp = TcpStream::connect((params.host.as_str(), params.port))
-        .await
-        .map_err(|e| format!("tcp connect: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-    let client_addr = tcp.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+    let ConnectedStream {
+        stream,
+        client_addr,
+    } = transport.connect(&params.host, params.port, &handle).await?;
 
     let (dvc_event_tx, mut dvc_event_rx) = mpsc::unbounded_channel::<DvcEvent>();
     let drdynvc = DrdynvcClient::new().with_dynamic_channel(RdpViewDvc::new(dvc_event_tx));
@@ -301,15 +376,15 @@ async fn run_session_inner(
     let mut connector =
         ClientConnector::new(build_config(&params), client_addr).with_static_channel(drdynvc);
 
-    let mut framed = TokioFramed::new(tcp);
+    let mut framed = TokioFramed::new(stream);
     handle.set_status("rdp handshake");
     let should_upgrade = connect_begin(&mut framed, &mut connector)
         .await
         .map_err(|e| format!("connect_begin: {e}"))?;
 
-    let tcp_stream = framed.into_inner_no_leftover();
+    let stream = framed.into_inner_no_leftover();
     handle.set_status("tls upgrade");
-    let (tls_stream, cert) = ironrdp_tls::upgrade(tcp_stream, &params.host)
+    let (tls_stream, cert) = ironrdp_tls::upgrade(stream, &params.host)
         .await
         .map_err(|e| format!("tls upgrade: {e}"))?;
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
@@ -449,5 +524,115 @@ async fn run_session_inner(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::DuplexStream;
+
+    struct DuplexTransport {
+        client_side: Mutex<Option<DuplexStream>>,
+        client_addr: SocketAddr,
+        seen_target: Arc<Mutex<Option<(String, u16)>>>,
+    }
+
+    impl RdpTransport for DuplexTransport {
+        type Stream = DuplexStream;
+
+        async fn connect(
+            &self,
+            host: &str,
+            port: u16,
+            handle: &Arc<SessionHandle>,
+        ) -> Result<ConnectedStream<DuplexStream>, String> {
+            handle.set_status("connecting tcp");
+            *self.seen_target.lock().unwrap() = Some((host.to_string(), port));
+            let stream = self
+                .client_side
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| "duplex already consumed".to_string())?;
+            Ok(ConnectedStream {
+                stream,
+                client_addr: self.client_addr,
+            })
+        }
+    }
+
+    fn sample_params() -> ConnectParams {
+        ConnectParams {
+            host: "workstation.example.internal".to_string(),
+            port: 3389,
+            username: "user".to_string(),
+            password: "secret".to_string(),
+            domain: Some("CORP".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_duplex_transport_starts_rdp_handshake() {
+        let (client_side, mut server_side) = tokio::io::duplex(16 * 1024);
+        let seen_target = Arc::new(Mutex::new(None));
+        let transport = DuplexTransport {
+            client_side: Mutex::new(Some(client_side)),
+            client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 42)), 49152),
+            seen_target: seen_target.clone(),
+        };
+        let handle = SessionHandle::new(None);
+        let task = tokio::spawn(run_session_with_transport(
+            sample_params(),
+            transport,
+            0,
+            handle.clone(),
+        ));
+
+        // TPKT header (version 3, reserved 0) + X.224 Connection Request PDU.
+        let mut buf = [0u8; 64];
+        let n = server_side.read(&mut buf).await.expect("read x224 cr");
+        assert!(n >= 11, "expected TPKT + X.224 CR, got {n} bytes");
+        assert_eq!(&buf[0..2], &[0x03, 0x00]);
+        assert_eq!(
+            seen_target.lock().unwrap().clone(),
+            Some(("workstation.example.internal".to_string(), 3389))
+        );
+        assert_ne!(handle.local_port(), 0);
+
+        drop(server_side);
+        task.await.unwrap();
+        assert!(
+            handle.status().starts_with("error: connect_begin:"),
+            "unexpected status: {}",
+            handle.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_duplex_transport_stops_cleanly() {
+        let (client_side, mut server_side) = tokio::io::duplex(16 * 1024);
+        let transport = DuplexTransport {
+            client_side: Mutex::new(Some(client_side)),
+            client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 43)), 49153),
+            seen_target: Arc::new(Mutex::new(None)),
+        };
+        let handle = SessionHandle::new(None);
+        let task = tokio::spawn(run_session_with_transport(
+            sample_params(),
+            transport,
+            0,
+            handle.clone(),
+        ));
+
+        let mut buf = [0u8; 64];
+        let n = server_side.read(&mut buf).await.expect("read x224 cr");
+        assert!(n >= 11);
+        assert_eq!(handle.status(), "rdp handshake");
+
+        handle.stop();
+        task.await.unwrap();
+        assert_eq!(handle.status(), "disconnected");
     }
 }
