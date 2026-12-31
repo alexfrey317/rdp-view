@@ -17,6 +17,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     private var connection: RelayConnection?
     private var observations = Set<AnyCancellable>()
     @Published private var requestedTab: Int?
+    private var selection = 0
     var switching: Bool { requestedTab != nil || openingTab }
     var recoveryAction: String { pages.first?.submissionHost == nil ? "Try again" : "Return to page" }
     private var revision = 0
@@ -68,6 +69,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         display(nil)
         for page in pages { page.navigation.disconnected() }
         revision = 0
+        selection = 0
         requestedTab = nil
         tabs = []
         selected = nil
@@ -83,15 +85,24 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
 
     func send(_ type: String, id: Int? = nil) {
         guard let connection else { return }
+        var message: [String: Any] = ["type": type]
         if type == "select" {
-            guard id != (requestedTab ?? selected) else { return }
+            guard let id, id != (requestedTab ?? selected), let tab = tabs.first(where: { $0.id == id }) else { return }
+            selection += 1
+            message["selection"] = selection
             requestedTab = id
+            // Show a warm page immediately. Keep input locked until Windows
+            // confirms the final swipe, including a reversal to the same tab.
+            if let page = pages.first(where: { $0.key == tab.key }),
+               page.navigation.desktop?.absoluteString == tab.url {
+                selected = id
+                activate(tab)
+            }
         }
         if type == "new" {
             guard !openingTab else { return }
             openingTab = true
         }
-        var message: [String: Any] = ["type": type]
         message["id"] = id ?? selected
         connection.send(message)
     }
@@ -107,6 +118,14 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         deadline?.cancel()
         switch message.type {
         case "tabs":
+            if let acknowledged = message.selection {
+                guard acknowledged >= selection else { return }
+            } else if let requestedTab, message.id != requestedTab,
+                      message.tabs?.contains(where: { $0.id == requestedTab }) == true {
+                // Older helpers only acknowledge by tab ID.
+                return
+            }
+            requestedTab = nil
             // An older poll may still contain tab closures or a reorder.
             // Ignore only the selected page's stale navigation.
             let previous = current
@@ -116,7 +135,6 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
                 return tab
             }
             selected = message.id
-            if requestedTab == selected || !tabs.contains(where: { $0.id == requestedTab }) { requestedTab = nil }
             notice = nil
             pages.removeAll { page in !tabs.contains { $0.key == page.key } }
             guard let tab = current else {
@@ -148,6 +166,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
             openingTab = false
             if message.id == selected { created = message.id }
         case "error":
+            if let acknowledged = message.selection, acknowledged < selection { return }
             requestedTab = nil
             openingTab = false
             notice = message.message
@@ -199,7 +218,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
 
     func go(_ text: String) {
         guard !switching, let tab = current else { return }
-        guard let destination = RelayNavigation.address(text) else {
+        guard let destination = RelayNavigation.address(text), !RelayNavigation.workspaceApp(destination) else {
             failure = "Enter a web address or search term."
             return
         }

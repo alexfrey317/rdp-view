@@ -20,7 +20,7 @@ struct RelayNavigation {
     }
 
     mutating func send(_ url: URL, history: Bool = false) -> Bool {
-        guard Self.shareable(url), !history || shared.contains(url),
+        guard !Self.workspaceApp(url), Self.shareable(url), !history || shared.contains(url),
               url != (pending.last ?? desktop) else { return false }
         // A round trip can finish between two desktop polls. In that case
         // there will be no echo to retire earlier intermediate destinations.
@@ -28,6 +28,13 @@ struct RelayNavigation {
         else { pending.append(url) }
         shared.insert(url)
         return true
+    }
+
+    static func workspaceApp(_ url: URL) -> Bool {
+        guard let port = url.port, [3190, 3191, 3200].contains(port),
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")) else { return false }
+        return host == "localhost" || host == "::1" || host == "loopback" ||
+            (host.hasPrefix("127.") && host.allSatisfy { $0.isNumber || $0 == "." })
     }
 
     static func shareable(_ url: URL) -> Bool {

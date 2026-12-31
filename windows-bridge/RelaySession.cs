@@ -7,7 +7,7 @@ namespace RdpViewBridge;
 
 internal sealed class RelaySession(ChromeHost chrome, string profile, Stream phone)
 {
-    private sealed record Tab(int id, string target, string title, string url, bool active, int index);
+    private sealed record Tab(int id, string target, string title, string url, bool active, int index, string? group);
     // A drag can arrive faster than Chrome acknowledges input. Keep its place
     // in the queue but update the coordinates until the consumer takes it.
     private sealed class Move(int id, JsonElement message)
@@ -26,7 +26,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
     private readonly Channel<object> _output = Channel.CreateBounded<object>(32);
     private bool _loading;
     private bool _local;
-    private int _revision;
+    private int _revision, _selection;
     private long _firstFrame, _attachingUntil, _restoreAt, _dragUntil;
     private CancellationToken _browserLifetime;
     private (double X, double Y) _scroll;
@@ -82,7 +82,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
                 {
                     _createdPage = null;
                     BridgeSession.Trace($"Relay failed: {ex.Message}");
-                    await Send(new { type = "error", message = "Chrome could not complete that action. Choose a regular web tab." }, stop.Token);
+                    await Send(new { type = "error", selection = _selection, message = "Chrome could not complete that action. Choose a regular web tab." }, stop.Token);
                 }
             }
         }
@@ -180,6 +180,12 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         await Release("Target.detachFromTarget", new { sessionId });
     }
 
+    // Installed app windows also report an active tab at index zero.
+    // Exclude the workspace origins before selecting or attaching to any tab.
+    private static bool WorkspaceApp(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Port is 3190 or 3191 or 3200 &&
+        (uri.IsLoopback || uri.IdnHost.TrimEnd('.').Equals("localhost", StringComparison.OrdinalIgnoreCase));
+
     private static bool Shareable(string? url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
@@ -197,10 +203,10 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
 
     private Task Snapshot(CancellationToken token) => Send(new
     {
-        type = "tabs", id = _selected?.id, revision = _revision,
+        type = "tabs", id = _selected?.id, revision = _revision, selection = _selection,
         tabs = _tabs.Select(t => new
         {
-            t.id, key = _local ? t.target : null, t.title, t.url,
+            t.id, key = _local ? t.target : null, t.title, t.url, t.group,
             loading = _loading && t == _selected
         }).ToArray()
     }, token);
@@ -215,6 +221,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         {
             if (Field(item, "browserContextId") != profile || !item.TryGetProperty("embedderData", out var meta)) continue;
             var url = Field(item, "url") ?? "";
+            if (WorkspaceApp(url)) continue;
             if (!url.StartsWith("https://") && !url.StartsWith("http://"))
             {
                 if (url is not ("about:blank" or "chrome://newtab/" or "chrome://new-tab-page/")) continue;
@@ -232,7 +239,8 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             var target = Field(item, "targetId")!;
             var id = _tabs.FirstOrDefault(t => t.target == target)?.id ?? ++_nextId;
             tabs.Add(new(id, target, title, url,
-                meta.GetProperty("tabActive").GetBoolean(), meta.GetProperty("tabStripIndex").GetInt32()));
+                meta.GetProperty("tabActive").GetBoolean(), meta.GetProperty("tabStripIndex").GetInt32(),
+                Field(meta, "tabGroupId")));
         }
         var next = tabs.OrderBy(t => t.index).ThenBy(t => t.id).ToArray();
         var current = next.FirstOrDefault(t => t.active && _createdPage != null && t.url == "" && !_tabs.Any(old => old.id == t.id))
@@ -249,11 +257,14 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             _firstFrame = Environment.TickCount64 + 120;
         _tabs = next;
         _selected = current;
-        if ((updated && _page != null) || (current == null && (updated || preferred != null))) await Snapshot(token);
+        if ((updated || (_local && preferred != null)) && _page != null) await Snapshot(token);
         if (current == null)
         {
             if (updated || preferred != null)
-                await Send(new { type = "error", message = "Select a web tab or tap + to open one." }, token);
+            {
+                await Snapshot(token);
+                await Send(new { type = "error", selection = _selection, message = "Select a web tab or tap + to open one." }, token);
+            }
             return;
         }
         if (_tabSession != null)
@@ -423,8 +434,6 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             return;
         }
         if (_local && type is not ("select" or "new" or "close" or "navigate")) return;
-        if (_local && type == "navigate" && m.TryGetProperty("revision", out var revision))
-            _revision = revision.GetInt32();
         if (type == "size")
         {
             _width = Math.Clamp(m.GetProperty("width").GetInt32(), 1, 2048);
@@ -448,8 +457,27 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             return;
         }
         if (!m.TryGetProperty("id", out var key)) return;
+        // A normal tab can have become an app since the last poll. Refresh
+        // before resolving the command, without acknowledging a select early.
+        try
+        {
+            if (_local || type is "select" or "close") await Refresh(token);
+        }
+        finally
+        {
+            // A poll preceding the command belongs to the previous revision.
+            // Errors, including a failed poll, must settle the new request.
+            if (_local && type == "select" && m.TryGetProperty("selection", out var selection))
+                _selection = selection.GetInt32();
+            if (_local && type == "navigate" && m.TryGetProperty("revision", out var revision))
+                _revision = revision.GetInt32();
+        }
         var tab = _tabs.FirstOrDefault(t => t.id == key.GetInt32());
-        if (tab == null) return;
+        if (tab == null)
+        {
+            if (_local && type == "select") await Refresh(token, key.GetInt32());
+            return;
+        }
         if (type is "select" or "close")
         {
             await chrome.Call(type == "select" ? "Target.activateTarget" : "Target.closeTarget", token,
@@ -463,7 +491,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         {
             case "navigate" when _local:
                 var destination = Field(m, "url");
-                if (!Shareable(destination)) return;
+                if (!Shareable(destination) || WorkspaceApp(destination)) return;
                 if (m.TryGetProperty("history", out var traversal) && traversal.GetBoolean())
                 {
                     // WebKit and Chrome histories can diverge during sign-in.

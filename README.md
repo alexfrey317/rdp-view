@@ -10,7 +10,9 @@ Mosaic only answers requests addressed to `127.0.0.1:3200`, so RDPView listens o
 
 Relay follows the active tab in your regular Windows Chrome profile. WebKit on the iPhone loads each site directly, so scrolling, zooming and typing happen locally. The phone needs its own network access to the site, including VPN where required. Sign in separately on the phone. Cookies, form input, scroll position and running page state stay on each device.
 
-Swipe across the address bar to change tabs. The phone keeps up to four recent pages in memory. Opening, navigating or closing a shared tab affects the desktop and can discard unsaved work. Addresses and ordinary top-level links you follow on the phone also open in Chrome. This can make the same GET request twice. Avoid using Relay for one-time links. Scripts, form submissions and redirects on the phone aren't replayed on the desktop, so pages can diverge. Chrome URL changes are picked up on the phone. Searches use Google.
+Swipe across the address bar to change tabs. The phone keeps up to four recent pages in memory and can show a cached page while waiting for Windows to confirm your last swipe. Tap the tab count to see your desktop groups. Tap a group to expand it. Chrome gives Relay group membership without the desktop names or colors, so each group shows its first site and tab count. Expanding a group affects only the phone.
+
+Opening, navigating or closing a shared tab affects the desktop and can discard unsaved work. Addresses and ordinary top-level links you follow on the phone also open in Chrome. This can make the same GET request twice. Avoid using Relay for one-time links. Scripts, form submissions and redirects on the phone aren't replayed on the desktop, so pages can diverge. Chrome URL changes are picked up on the phone. Searches use Google.
 
 1. Run the RDPView Windows launcher as described below. An existing launcher with Relay support can stay running. Publish the background helper with `dotnet publish relay -c Release`. Copy just `Relay.exe` from `relay/bin/Release/net9.0-windows/win-x64/publish/` to a Windows machine with the .NET 9 runtime.
 2. On the desktop, open `chrome://inspect/#remote-debugging` in your regular Windows Chrome. Enable remote debugging only if permitted. No extension or registry changes are needed. If the control is disabled by policy, Relay cannot connect this way.
@@ -19,7 +21,7 @@ Swipe across the address bar to change tabs. The phone keeps up to four recent p
 
 Chrome's approval grants broad browser access. Use this only on a trusted workstation. The helper connects to Chrome on loopback and serves one current-user pipe in the same Windows session. The RDP virtual channel carries tab titles, addresses, IDs and commands. The local-rendering client sends no viewport size or touch events and requests no images. Update both the iPhone app and the helper for this mode. Older phone builds still use the screencast protocol.
 
-Relay uses Chrome's default browser context. It shows web tabs and new tabs, excluding incognito and settings pages. Chrome reports an active tab per window. With several windows, choose a tab in the phone grid to disambiguate.
+Relay uses Chrome's default browser context. It shows web tabs and new tabs, excluding incognito and settings pages. The helper skips Mosaic and Progress on loopback ports 3190, 3191 and 3200, including ordinary tabs at those addresses. Chrome reports an active tab per window. With several windows, choose a tab in the phone grid to disambiguate.
 
 Back and Forward use this phone’s history. Sites that require insecure HTTP may be blocked by iOS. Use HTTPS where possible.
 

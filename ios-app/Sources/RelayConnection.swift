@@ -5,13 +5,39 @@ struct ChromeTab: Decodable, Identifiable {
     let key: String
     let title: String
     let url: String
+    let group: String?
 
     var host: String { URL(string: url)?.host ?? "New Tab" }
+}
+
+// Keep ungrouped tabs in place. With several Chrome windows, their strip
+// indices can interleave, so collect each group at its first occurrence.
+struct TabSection: Identifiable {
+    let group: String?
+    var tabs: [ChromeTab]
+    var id: String { group ?? "tab-\(tabs[0].id)" }
+
+    static func sections(_ tabs: [ChromeTab]) -> [TabSection] {
+        var result = [TabSection]()
+        var positions = [String: Int]()
+        for tab in tabs {
+            if let group = tab.group, let index = positions[group] {
+                result[index].tabs.append(tab)
+            } else if tab.group == nil, let last = result.indices.last, result[last].group == nil {
+                result[last].tabs.append(tab)
+            } else {
+                if let group = tab.group { positions[group] = result.count }
+                result.append(TabSection(group: tab.group, tabs: [tab]))
+            }
+        }
+        return result
+    }
 }
 
 struct RelayMessage: Decodable {
     let type: String
     let revision: Int?
+    let selection: Int?
     let id: Int?
     let tabs: [ChromeTab]?
     let message: String?

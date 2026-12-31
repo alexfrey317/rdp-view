@@ -6,6 +6,7 @@ struct RelayView: View {
     @StateObject private var browser = RelayBrowser()
     @State private var address = ""
     @State private var overview = false
+    @State private var expandedGroups = Set<String>()
     @State private var editingTab: Int?
     private var editing: Bool { editingTab != nil && editingTab == browser.selected }
     @FocusState private var addressFocused: Bool
@@ -48,7 +49,7 @@ struct RelayView: View {
                 .frame(height: 2)
             VStack(spacing: 4) {
                 addressBar.disabled(browser.openingTab)
-                if !editing { toolbar.disabled(browser.openingTab) }
+                if !editing { toolbar.disabled(browser.switching) }
             }
             .padding(.horizontal, 14).padding(.top, 7)
             .background(.bar)
@@ -100,7 +101,7 @@ struct RelayView: View {
                             Text(browser.url?.host ?? "Search or enter address")
                                 .lineLimit(1).frame(maxWidth: .infinity)
                         }.contentShape(Rectangle())
-                    }
+                    }.disabled(browser.switching)
                     control("Reload", "arrow.clockwise", action: browser.reload)
                 }
             }
@@ -125,7 +126,11 @@ struct RelayView: View {
             control("New tab", "plus", action: newTab)
                 .background(Color(uiColor: .tertiarySystemFill), in: Circle())
             Spacer()
-            Button { browser.snapshot(); overview = true } label: {
+            Button {
+                browser.snapshot()
+                if let group = browser.current?.group { expandedGroups.insert(group) }
+                overview = true
+            } label: {
                 Text("\(browser.tabs.count)").font(.caption.bold())
                     .frame(width: 24, height: 24)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(lineWidth: 2))
@@ -162,39 +167,71 @@ struct RelayView: View {
         browser.send("new")
     }
 
+    private func cards(_ tabs: [ChromeTab]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 14)], spacing: 16) {
+            ForEach(tabs) { tab in
+                VStack(spacing: 0) {
+                    HStack {
+                        Text(tab.title.isEmpty ? tab.host : tab.title)
+                            .font(.subheadline.weight(.medium)).lineLimit(1)
+                        Spacer(minLength: 0)
+                        control("Close \(tab.title)", "xmark") { browser.send("close", id: tab.id) }
+                    }.padding(.leading, 12)
+                    Button {
+                        browser.send("select", id: tab.id)
+                        overview = false
+                    } label: {
+                        Color(uiColor: .secondarySystemGroupedBackground)
+                            .frame(height: 180)
+                            .overlay(alignment: .top) {
+                                if let preview = browser.preview(tab) {
+                                    Image(uiImage: preview).resizable().scaledToFill()
+                                } else {
+                                    VStack(spacing: 12) {
+                                        Image(systemName: "globe").font(.largeTitle)
+                                        Text(tab.host).lineLimit(2).font(.footnote)
+                                    }.padding().frame(maxHeight: .infinity)
+                                }
+                            }.clipped()
+                    }.accessibilityLabel(tab.title)
+                }
+                .background(Color(uiColor: .tertiarySystemFill))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(tab.id == browser.selected ? Color.blue : Color.clear, lineWidth: 2))
+            }
+        }
+    }
+
+    private func groupCard(_ section: TabSection, group: String) -> some View {
+        let expanded = expandedGroups.contains(group)
+        return VStack(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if expanded { expandedGroups.remove(group) }
+                    else { expandedGroups.insert(group) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.stack.fill").foregroundStyle(.blue)
+                    Text(section.tabs[0].host).lineLimit(1).font(.headline)
+                    Spacer()
+                    Text("\(section.tabs.count)").monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption.bold())
+                }.frame(minHeight: 32).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if expanded { cards(section.tabs) }
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+    }
+
     private var tabGrid: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 14)], spacing: 16) {
-                    ForEach(browser.tabs) { tab in
-                        VStack(spacing: 0) {
-                            HStack {
-                                Text(tab.title.isEmpty ? tab.host : tab.title)
-                                    .font(.subheadline.weight(.medium)).lineLimit(1)
-                                Spacer(minLength: 0)
-                                control("Close \(tab.title)", "xmark") { browser.send("close", id: tab.id) }
-                            }.padding(.leading, 12)
-                            Button {
-                                browser.send("select", id: tab.id)
-                                overview = false
-                            } label: {
-                                Color(uiColor: .secondarySystemGroupedBackground)
-                                    .frame(height: 180)
-                                    .overlay(alignment: .top) {
-                                        if let preview = browser.preview(tab) {
-                                            Image(uiImage: preview).resizable().scaledToFill()
-                                        } else {
-                                            VStack(spacing: 12) {
-                                                Image(systemName: "globe").font(.largeTitle)
-                                                Text(tab.host).lineLimit(2).font(.footnote)
-                                            }.padding().frame(maxHeight: .infinity)
-                                        }
-                                    }.clipped()
-                            }.accessibilityLabel(tab.title)
-                        }
-                        .background(Color(uiColor: .tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(tab.id == browser.selected ? Color.blue : Color.clear, lineWidth: 2))
+                LazyVStack(spacing: 16) {
+                    ForEach(TabSection.sections(browser.tabs)) { section in
+                        if let group = section.group { groupCard(section, group: group) }
+                        else { cards(section.tabs) }
                     }
                 }.padding()
             }
