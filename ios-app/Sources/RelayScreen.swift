@@ -13,6 +13,11 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var url: URL?
     @Published var progress = 0.0
     @Published private(set) var web: WKWebView?
+    @Published private(set) var desktop = false
+    @Published private(set) var documents = [RelayMessage]()
+    private var preferDesktop = true
+    var document: RelayMessage? { documents.first { $0.id == selected && $0.url == current?.url } }
+    var readyForInput: Bool { !switching && document?.selection == selection }
     var current: ChromeTab? { tabs.first { $0.id == selected } }
     private var connection: RelayConnection?
     private var observations = Set<AnyCancellable>()
@@ -46,7 +51,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
             return
         }
         connection = link
-        link.send(["type": "local"])
+        link.send(["type": "local", "desktop": preferDesktop])
         deadline = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled, let self, self.connection === link else { return }
@@ -66,6 +71,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         deadline = nil
         connection?.stop()
         connection = nil
+        documents = []
         display(nil)
         for page in pages { page.navigation.disconnected() }
         revision = 0
@@ -83,6 +89,16 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         notice = "Open Chrome on Windows and check that Relay is running."
     }
 
+    func changeRenderer() {
+        preferDesktop = !desktop
+        connect()
+    }
+
+    func act(document key: String, action: [String: Any]) {
+        guard desktop, readyForInput, document?.document == key, let selected else { return }
+        connection?.send(["type": "action", "id": selected, "document": key, "action": action])
+    }
+
     func send(_ type: String, id: Int? = nil) {
         guard let connection else { return }
         var message: [String: Any] = ["type": type]
@@ -93,7 +109,11 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
             requestedTab = id
             // Show a warm page immediately. Keep input locked until Windows
             // confirms the final swipe, including a reversal to the same tab.
-            if let page = pages.first(where: { $0.key == tab.key }),
+            if desktop, documents.contains(where: { $0.id == id && $0.url == tab.url }) {
+                selected = id
+                url = URL(string: tab.url)
+                failure = nil
+            } else if !desktop, let page = pages.first(where: { $0.key == tab.key }),
                page.navigation.desktop?.absoluteString == tab.url {
                 selected = id
                 activate(tab)
@@ -126,6 +146,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
                 return
             }
             requestedTab = nil
+            desktop = message.desktop == true
             // An older poll may still contain tab closures or a reorder.
             // Ignore only the selected page's stale navigation.
             let previous = current
@@ -136,10 +157,20 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
             }
             selected = message.id
             notice = nil
+            documents.removeAll { item in !tabs.contains { $0.id == item.id && $0.url == item.url } }
             pages.removeAll { page in !tabs.contains { $0.key == page.key } }
             guard let tab = current else {
                 display(nil)
                 notice = "Choose a web tab or tap + to open one."
+                return
+            }
+            if desktop {
+                failure = nil
+                url = tab.url.isEmpty ? nil : URL(string: tab.url)
+                if let url, !RelayNavigation.shareable(url) {
+                    self.url = nil
+                    failure = "Private address. Continue on Windows."
+                }
                 return
             }
             if tab.key == previous?.key && tab.url == previous?.url { return }
@@ -161,6 +192,21 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
                 failure = nil
             } else if changed || (page.failure == nil && !page.view.isLoading && page.view.url == nil) {
                 load(destination)
+            }
+        case "content":
+            guard desktop, message.selection == selection, message.id == selected,
+                  message.url == current?.url, message.document != nil, let content = message.content else { return }
+            guard !content.isEmpty else {
+                failure = "Chrome couldn’t read this page. Try browsing on this iPhone."
+                return
+            }
+            failure = nil
+            documents.removeAll { $0.id == selected }
+            documents.insert(message, at: 0)
+            if documents.count > 4 { documents.removeLast() }
+        case "rejected":
+            if desktop, message.selection == selection, message.id == selected {
+                failure = "This control changed on Windows. Refresh the view and try again."
             }
         case "created":
             openingTab = false
@@ -222,6 +268,10 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
             failure = "Enter a web address or search term."
             return
         }
+        if desktop {
+            connection?.send(["type": "navigate", "id": tab.id, "url": destination.absoluteString])
+            return
+        }
         activate(tab)
         sync(destination)
         load(destination)
@@ -236,6 +286,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func reload() {
+        if desktop && !switching { send("reload"); return }
         guard !switching, web != nil else { return }
         if failure != nil, let page = pages.first {
             if let retryURL = page.retryURL { load(retryURL) }
@@ -248,6 +299,7 @@ final class RelayBrowser: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func history(back: Bool) {
+        if desktop && !switching { send(back ? "back" : "forward"); return }
         guard !switching, let web else { return }
         if back, failure != nil, let restored = web.url {
             pages.first?.failure = nil

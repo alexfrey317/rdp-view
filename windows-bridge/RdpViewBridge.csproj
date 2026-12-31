@@ -6,4 +6,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>RdpViewBridge</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="desktop.js" LogicalName="desktop.js" />
+  </ItemGroup>
 </Project>

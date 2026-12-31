@@ -24,8 +24,31 @@ struct RelayView: View {
                 } else if let failure = browser.failure {
                     VStack(spacing: 16) {
                         Text(failure).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                        if browser.web != nil { Button(browser.recoveryAction, action: browser.reload).buttonStyle(.bordered) }
+                        if browser.desktop {
+                            Button("Refresh view", action: browser.connect).buttonStyle(.bordered)
+                            Button("Browse on iPhone", action: browser.changeRenderer)
+                        } else if browser.web != nil {
+                            Button(browser.recoveryAction, action: browser.reload).buttonStyle(.bordered)
+                        }
                     }.padding(32)
+                } else if browser.desktop && browser.current?.url.isEmpty == false {
+                    ForEach(browser.documents, id: \.id) { item in
+                        let visible = item.id == browser.selected
+                        DesktopView(browser: browser, item: item)
+                            .opacity(visible ? 1 : 0)
+                            .allowsHitTesting(visible && browser.readyForInput)
+                            .accessibilityHidden(!visible)
+                    }
+                    if !browser.readyForInput {
+                        ProgressView("Reading Windows Chrome…")
+                            .opacity(browser.document == nil ? 1 : 0)
+                            .task(id: browser.current?.key) {
+                                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                                if !Task.isCancelled && !browser.readyForInput && !browser.switching {
+                                    browser.failure = "Windows Chrome hasn’t sent this page. Try refreshing the view."
+                                }
+                            }
+                    }
                 } else if let web = browser.web {
                     RelayCanvas(web: web, options: options)
                         .id(ObjectIdentifier(web))
@@ -97,7 +120,8 @@ struct RelayView: View {
                         editingTab = browser.selected
                     } label: {
                         HStack {
-                            Image(systemName: browser.url?.scheme == "http" ? "exclamationmark.triangle" : "globe")
+                            Image(systemName: browser.url?.scheme == "http" ? "exclamationmark.triangle" :
+                                (browser.desktop ? "desktopcomputer" : "globe"))
                             Text(browser.url?.host ?? "Search or enter address")
                                 .lineLimit(1).frame(maxWidth: .infinity)
                         }.contentShape(Rectangle())
@@ -148,7 +172,11 @@ struct RelayView: View {
                     }
                 }
                 Button(action: options) { Label("Connection options", systemImage: "desktopcomputer") }
-                Text("Tabs sync with Chrome. Website sign-ins stay on this iPhone.")
+                Button(action: browser.changeRenderer) {
+                    Label(browser.desktop ? "Browse on iPhone" : "Use Windows Chrome",
+                          systemImage: browser.desktop ? "iphone" : "desktopcomputer")
+                }
+                Text(browser.desktop ? "Actions happen in Windows Chrome." : "Website sign-ins stay on this iPhone.")
             } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }.accessibilityLabel("More")

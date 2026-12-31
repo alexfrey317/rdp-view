@@ -26,6 +26,8 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
     private readonly Channel<object> _output = Channel.CreateBounded<object>(32);
     private bool _loading;
     private bool _local;
+    private bool _desktop;
+    private DesktopPage? _document;
     private int _revision, _selection;
     private long _firstFrame, _attachingUntil, _restoreAt, _dragUntil;
     private CancellationToken _browserLifetime;
@@ -65,6 +67,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
                     {
                         if (!_local && _width == 0) continue;
                         await Refresh(stop.Token);
+                        if (_desktop) await PublishPage(stop.Token);
                         if (_local) continue;
                         if (_page != null && _restoreAt != 0 && Environment.TickCount64 >= _restoreAt)
                             await ChangeQuality(false, stop.Token);
@@ -157,6 +160,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         var sessionId = _tabSession;
         var page = _page;
         _tabSession = _page = _pending = _lastSent = null;
+        _document = null;
         _firstFrame = _restoreAt = _dragUntil = 0;
         _loading = false;
         if (sessionId == null) return;
@@ -203,13 +207,33 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
 
     private Task Snapshot(CancellationToken token) => Send(new
     {
-        type = "tabs", id = _selected?.id, revision = _revision, selection = _selection,
+        type = "tabs", id = _selected?.id, revision = _revision, selection = _selection, desktop = _desktop,
         tabs = _tabs.Select(t => new
         {
             t.id, key = _local ? t.target : null, t.title, t.url, t.group,
             loading = _loading && t == _selected
         }).ToArray()
     }, token);
+
+    private async Task PublishPage(CancellationToken token)
+    {
+        if (_page == null || _selected == null || !Shareable(_selected.url)) return;
+        _document ??= new DesktopPage(chrome, _page);
+        try
+        {
+            var content = await _document.Capture(_selected.url, token);
+            if (content != null) await Send(new
+            {
+                type = "content", _selected.id, _selected.url, selection = _selection,
+                document = _document.Document, loader = _document.Loader, content
+            }, token);
+        }
+        catch (ChromeHost.ChromeError)
+        {
+            // The execution context can disappear between a redirect and the next poll.
+            _document = null;
+        }
+    }
 
     // Only tab targets carry the actual strip position and active flag. Chrome
     // doesn't emit a target event for every selection or reorder.
@@ -255,6 +279,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         // about:blank. Request a fresh frame if no paint follows the URL update.
         else if (!_local && _selected?.url == "" && current?.url.Length > 0)
             _firstFrame = Environment.TickCount64 + 120;
+        if (_selected?.url != current?.url) _document = null;
         _tabs = next;
         _selected = current;
         if ((updated || (_local && preferred != null)) && _page != null) await Snapshot(token);
@@ -342,6 +367,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             var info = args.GetProperty("targetInfo");
             if (Field(info, "type") != "page" || Field(info, "subtype") != null) return;
             _page = Field(args, "sessionId");
+            _document = null;
             _pending = null;
             if (!_local)
             {
@@ -353,6 +379,7 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             }
             // The phone can send "go" immediately after either message.
             await Snapshot(token);
+            if (_desktop) await PublishPage(token);
             if (_createdPage != null)
             {
                 var created = _createdPage;
@@ -430,10 +457,12 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         if (type == "local" && _width == 0 && !_local)
         {
             _local = true;
+            _desktop = m.TryGetProperty("desktop", out var desktop) && desktop.ValueKind == JsonValueKind.True;
             await Refresh(token, -1);
             return;
         }
-        if (_local && type is not ("select" or "new" or "close" or "navigate")) return;
+        if (_local && type is not ("select" or "new" or "close" or "navigate") &&
+            !(_desktop && type is "action" or "back" or "forward" or "reload")) return;
         if (type == "size")
         {
             _width = Math.Clamp(m.GetProperty("width").GetInt32(), 1, 2048);
@@ -468,7 +497,12 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
             // A poll preceding the command belongs to the previous revision.
             // Errors, including a failed poll, must settle the new request.
             if (_local && type == "select" && m.TryGetProperty("selection", out var selection))
+            {
                 _selection = selection.GetInt32();
+                // The phone may have skipped this page while waiting for an
+                // earlier swipe. Send a fresh control map even on reselect.
+                _document = null;
+            }
             if (_local && type == "navigate" && m.TryGetProperty("revision", out var revision))
                 _revision = revision.GetInt32();
         }
@@ -489,6 +523,11 @@ internal sealed class RelaySession(ChromeHost chrome, string profile, Stream pho
         if (_page == null) throw new ChromeHost.ChromeError("waiting for page");
         switch (type)
         {
+            case "action" when _desktop:
+                if (_document == null || !Shareable(tab.url) || !await _document.Act(tab.url, m, token))
+                    await Send(new { type = "rejected", tab.id, selection = _selection }, token);
+                else if (!m.GetProperty("action").TryGetProperty("text", out _)) await PublishPage(token);
+                break;
             case "navigate" when _local:
                 var destination = Field(m, "url");
                 if (!Shareable(destination) || WorkspaceApp(destination)) return;

@@ -36,6 +36,11 @@ struct TabSection: Identifiable {
 
 struct RelayMessage: Decodable {
     let type: String
+    let desktop: Bool?
+    let document: String?
+    let loader: String?
+    let content: String?
+    let url: String?
     let revision: Int?
     let selection: Int?
     let id: Int?
