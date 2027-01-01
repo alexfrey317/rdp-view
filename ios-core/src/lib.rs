@@ -51,8 +51,6 @@ pub unsafe extern "C" fn rdpview_start(
     domain: *const c_char,
     status_changed: Option<extern "C" fn()>,
 ) -> i32 {
-    rdpview_stop();
-
     let host = cstr_to_string(host);
     let username = cstr_to_string(username);
     let password = cstr_to_string(password);
@@ -74,8 +72,11 @@ pub unsafe extern "C" fn rdpview_start(
     };
 
     let handle = SessionHandle::new(status_changed);
-    if let Ok(mut guard) = CURRENT.lock() {
-        *guard = Some(handle.clone());
+    if let Ok(mut guard) = CURRENT.lock()
+        && let Some(old) = guard.replace(handle.clone())
+    {
+        handle.inherit_ports(&old);
+        old.stop();
     }
 
     runtime().spawn(run_session(params, handle));
@@ -165,8 +166,6 @@ pub unsafe extern "C" fn rdpview_start_with_vpn(
     vpn_cookie: *const c_char,
     status_changed: Option<extern "C" fn()>,
 ) -> i32 {
-    rdpview_stop_keep_vpn();
-
     let host = cstr_to_string(host);
     let username = cstr_to_string(username);
     let password = cstr_to_string(password);
@@ -208,8 +207,11 @@ pub unsafe extern "C" fn rdpview_start_with_vpn(
     });
 
     let handle = SessionHandle::new(status_changed);
-    if let Ok(mut guard) = CURRENT.lock() {
-        *guard = Some(handle.clone());
+    if let Ok(mut guard) = CURRENT.lock()
+        && let Some(old) = guard.replace(handle.clone())
+    {
+        handle.inherit_ports(&old);
+        old.stop_keep_vpn();
     }
 
     runtime().spawn(run_session_with_transport(params, transport, 3200, handle));

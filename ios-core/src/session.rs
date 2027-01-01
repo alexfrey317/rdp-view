@@ -81,6 +81,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 pub struct SessionHandle {
     id: u64,
     local_port: AtomicU16,
+    ports: Mutex<Option<LocalPorts>>,
     status: Mutex<String>,
     status_changed: Option<extern "C" fn()>,
     stop_tx: tokio::sync::watch::Sender<bool>,
@@ -98,6 +99,7 @@ impl SessionHandle {
         Arc::new(Self {
             id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             local_port: AtomicU16::new(0),
+            ports: Mutex::new(None),
             status: Mutex::new("connecting".to_string()),
             status_changed,
             stop_tx,
@@ -128,6 +130,25 @@ impl SessionHandle {
 
     pub fn local_port(&self) -> u16 {
         self.local_port.load(Ordering::SeqCst)
+    }
+
+    // A reconnect replaces the transport, but WebKit must keep both original origins.
+    pub fn inherit_ports(&self, old: &SessionHandle) {
+        if let Some(ports) = old.ports.lock().unwrap().take() {
+            self.local_port.store(old.local_port(), Ordering::SeqCst);
+            *self.ports.lock().unwrap() = Some(ports);
+        }
+    }
+
+    async fn bind_ports(&self, mosaic_port: u16) -> Result<(), String> {
+        if self.ports.lock().unwrap().is_none() {
+            let mosaic = bind(mosaic_port).await?;
+            let progress = bind(0).await?;
+            let port = progress.local_addr().map_err(|e| e.to_string())?.port();
+            *self.ports.lock().unwrap() = Some(LocalPorts::new(mosaic, progress));
+            self.local_port.store(port, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -169,11 +190,13 @@ impl SessionHandle {
     }
 
     pub fn stop(&self) {
+        self.ports.lock().unwrap().take();
         self.send_vpn_bye.store(true, Ordering::SeqCst);
         self.stop_tx.send_replace(true);
     }
 
     pub fn stop_keep_vpn(&self) {
+        self.ports.lock().unwrap().take();
         self.send_vpn_bye.store(false, Ordering::SeqCst);
         self.stop_tx.send_replace(true);
     }
@@ -287,6 +310,46 @@ async fn bind(port: u16) -> Result<TcpListener, String> {
     }
 }
 
+type Incoming = (TcpStream, u16);
+
+// Keep accepting during an outage so requests made offline are closed, never
+// queued for a later session. Each bridge opening gets a new receiver.
+struct LocalPorts(tokio::sync::watch::Sender<Option<mpsc::Sender<Incoming>>>);
+
+impl LocalPorts {
+    fn new(mosaic: TcpListener, progress: TcpListener) -> Self {
+        let (tx, mut route) = tokio::sync::watch::channel::<Option<mpsc::Sender<Incoming>>>(None);
+        tokio::spawn(async move {
+            loop {
+                let (accepted, port) = tokio::select! {
+                    biased;
+                    changed = route.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                    sock = mosaic.accept() => (sock, MOSAIC),
+                    sock = progress.accept() => (sock, PROGRESS),
+                };
+                match accepted {
+                    Ok((sock, _)) => {
+                        if let Some(tx) = route.borrow().as_ref() {
+                            let _ = tx.try_send((sock, port));
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    fn attach(&self) -> mpsc::Receiver<Incoming> {
+        let (tx, rx) = mpsc::channel(64);
+        self.0.send_replace(Some(tx));
+        rx
+    }
+}
+
 fn open_stream(
     sock: TcpStream,
     target_port: u16,
@@ -305,43 +368,48 @@ fn open_stream(
         payload: target_port.to_string().into_bytes(),
     });
     let out_tx = out_frame_tx.clone();
-    let streams_ref = streams.clone();
+    let streams_ref = Arc::downgrade(streams);
     tokio::spawn(async move {
         let (mut r, mut w) = sock.into_split();
-        let writer = tokio::spawn(async move {
+        let writer = async {
             while let Some(chunk) = to_sock_rx.recv().await {
                 if w.write_all(&chunk).await.is_err() {
                     break;
                 }
             }
-        });
-        let mut buf = [0u8; 16384];
-        loop {
-            match r.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if out_tx
+        };
+        let reader = async {
+            let mut buf = [0u8; 16384];
+            while let Ok(n) = r.read(&mut buf).await {
+                if n == 0
+                    || out_tx
                         .send(Frame {
                             kind: FrameType::Data,
                             stream_id: sid,
                             payload: buf[..n].to_vec(),
                         })
                         .is_err()
-                    {
-                        break;
-                    }
+                {
+                    break;
                 }
             }
+        };
+        // Dropping the session map must also wake an idle browser socket.
+        tokio::select! {
+            _ = writer => {}
+            _ = reader => {}
+            _ = out_tx.closed() => {}
         }
         let _ = out_tx.send(Frame {
             kind: FrameType::Close,
             stream_id: sid,
             payload: Vec::new(),
         });
-        if let Ok(mut map) = streams_ref.lock() {
+        if let Some(streams) = streams_ref.upgrade()
+            && let Ok(mut map) = streams.lock()
+        {
             map.remove(&sid);
         }
-        writer.abort();
     });
 }
 
@@ -408,14 +476,7 @@ async fn run_session_inner<T: RdpTransport>(
     mosaic_port: u16,
     handle: Arc<SessionHandle>,
 ) -> Result<(), String> {
-    // Mosaic only answers requests whose Host is its own port, so mirror that port here.
-    let mosaic = bind(mosaic_port).await?;
-    let progress = bind(0).await?;
-    let port = progress
-        .local_addr()
-        .map_err(|e| format!("local_addr: {e}"))?
-        .port();
-    handle.local_port.store(port, Ordering::SeqCst);
+    handle.bind_ports(mosaic_port).await?;
 
     let ConnectedStream {
         stream,
@@ -493,33 +554,31 @@ async fn run_session_inner<T: RdpTransport>(
 
     handle.set_status("waiting for windows bridge");
 
-    let (out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
+    let (mut out_frame_tx, mut out_frame_rx) = mpsc::unbounded_channel::<Frame>();
+    let mut incoming: Option<mpsc::Receiver<Incoming>> = None;
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let mut next_stream_id = 1u32;
     let mut dvc_channel_id: Option<u32> = None;
 
     loop {
         tokio::select! {
-            accepted = mosaic.accept(), if dvc_channel_id.is_some() => {
-                if let Ok((sock, _)) = accepted {
-                    open_stream(sock, MOSAIC, next_stream_id, &streams, &out_frame_tx);
-                    next_stream_id += 1;
-                }
-            }
-            accepted = progress.accept(), if dvc_channel_id.is_some() => {
-                if let Ok((sock, _)) = accepted {
-                    open_stream(sock, PROGRESS, next_stream_id, &streams, &out_frame_tx);
-                    next_stream_id += 1;
-                }
+            Some((sock, port)) = async { incoming.as_mut()?.recv().await }, if incoming.is_some() => {
+                open_stream(sock, port, next_stream_id, &streams, &out_frame_tx);
+                next_stream_id += 1;
             }
             Some(ev) = dvc_event_rx.recv() => {
                 match ev {
                     DvcEvent::Opened(cid) => {
+                        incoming = Some(handle.ports.lock().unwrap().as_ref().ok_or("session stopped")?.attach());
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
                     DvcEvent::Closed => {
                         dvc_channel_id = None;
+                        incoming = None;
+                        // Never carry writes or unaccepted sockets across a bridge outage.
+                        (out_frame_tx, out_frame_rx) = mpsc::unbounded_channel();
+
                         handle.set_status("waiting for windows bridge");
                         if let Ok(mut map) = streams.lock() {
                             map.clear();
@@ -582,10 +641,40 @@ async fn run_session_inner<T: RdpTransport>(
 }
 
 #[cfg(test)]
+mod recovery_tests;
+
+#[cfg(test)]
 mod transport_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::DuplexStream;
+
+    #[tokio::test]
+    async fn reconnect_keeps_origin_and_discards_offline_requests() {
+        let first = SessionHandle::new(None);
+        first.bind_ports(0).await.unwrap();
+        let address = ("127.0.0.1", first.local_port());
+        let mut rx = first.ports.lock().unwrap().as_ref().unwrap().attach();
+        let first_client = TcpStream::connect(address).await.unwrap();
+        let (sock, port) = rx.recv().await.unwrap();
+        assert_eq!(port, PROGRESS);
+        drop((first_client, sock, rx));
+
+        let mut offline = TcpStream::connect(address).await.unwrap();
+        let mut buf = [0; 1];
+        let result = tokio::time::timeout(Duration::from_secs(1), offline.read(&mut buf)).await;
+        assert!(matches!(result, Ok(Ok(0)) | Ok(Err(_))));
+
+        let next = SessionHandle::new(None);
+        next.inherit_ports(&first);
+        first.stop_keep_vpn();
+        next.bind_ports(0).await.unwrap();
+        assert_eq!(next.local_port(), address.1);
+        let mut rx = next.ports.lock().unwrap().as_ref().unwrap().attach();
+        let client = TcpStream::connect(address).await.unwrap();
+        let (sock, _) = rx.recv().await.unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), client.local_addr().unwrap());
+    }
 
     struct DuplexTransport {
         client_side: Mutex<Option<DuplexStream>>,
