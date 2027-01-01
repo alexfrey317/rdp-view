@@ -143,7 +143,7 @@ impl SessionHandle {
     async fn bind_ports(&self, mosaic_port: u16) -> Result<(), String> {
         if self.ports.lock().unwrap().is_none() {
             let mosaic = bind(mosaic_port).await?;
-            let progress = bind(0).await?;
+            let progress = bind(self.local_port()).await?;
             let port = progress.local_addr().map_err(|e| e.to_string())?.port();
             let ports =
                 LocalPorts::new(mosaic, progress).map_err(|e| format!("loopback bind: {e}"))?;
@@ -151,6 +151,27 @@ impl SessionHandle {
             self.local_port.store(port, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    async fn attach_ports(&self, mosaic_port: u16) -> Result<mpsc::Receiver<Incoming>, String> {
+        // iOS can invalidate listening sockets during suspension. A failed
+        // marker must not leave every subsequent attempt inheriting dead ports.
+        {
+            let mut ports = self.ports.lock().unwrap();
+            let next = ports.as_ref().ok_or("session stopped")?.attach();
+            if !next.is_closed() {
+                return Ok(next);
+            }
+            ports.take();
+        }
+        self.bind_ports(mosaic_port).await?;
+        let ports = self.ports.lock().unwrap();
+        let next = ports.as_ref().ok_or("session stopped")?.attach();
+        if next.is_closed() {
+            Err("loopback reconnect failed".into())
+        } else {
+            Ok(next)
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -639,11 +660,7 @@ async fn run_session_inner<T: RdpTransport>(
             Some(ev) = dvc_event_rx.recv() => {
                 match ev {
                     DvcEvent::Opened(cid) => {
-                        let next = handle.ports.lock().unwrap().as_ref().ok_or("session stopped")?.attach();
-                        if next.is_closed() {
-                            return Err("loopback reconnect failed".into());
-                        }
-                        incoming = Some(next);
+                        incoming = Some(handle.attach_ports(mosaic_port).await?);
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
@@ -717,6 +734,9 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod backlog_tests;
+
+#[cfg(test)]
+mod suspended_tests;
 
 #[cfg(test)]
 mod transport_tests {
