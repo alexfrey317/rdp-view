@@ -931,7 +931,7 @@ struct ContentView: View {
     @ViewBuilder
     private func page(_ name: String, port: UInt16, shown: Bool) -> some View {
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
-            WebAppView(url: url, name: name, connected: bridge.status == "ready", showOptions: { options = true },
+            WebAppView(url: url, name: name, connected: bridge.status == "ready", shown: shown, showOptions: { options = true },
                        disconnect: { bridge.disconnect(signOutVpn: false) }, makeWebView: bridge.takeWebView) {
                 bridge.record("\(name) loaded")
             }

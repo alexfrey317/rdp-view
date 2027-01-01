@@ -22,6 +22,14 @@ The local `bridge.log` records session qualification, channel open time, retry c
 
 Run both executables with `--self-test`.
 
+### Mosaic dictation on iPhone
+
+Tap the microphone in Mosaic and allow dictation, speech recognition and
+microphone access. The square appears after the first audio buffer arrives.
+Tap it to stop and review the draft. RDPView uses Apple Speech on the phone
+when available. Apple may process audio for other languages. Only text goes
+to the workstation. Switching workspaces or leaving the app stops capture.
+
 ## iPhone
 
 Pushes never start the macOS workflow. Run `./check` from the repository root to test Rust and both Windows programs locally. Use Bash, Rust and the .NET SDK.

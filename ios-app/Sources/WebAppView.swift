@@ -5,6 +5,8 @@ struct WebAppView: View {
     let url: URL
     let name: String
     let connected: Bool
+    let shown: Bool
+    @Environment(\.scenePhase) private var phase
     let showOptions: () -> Void
     let disconnect: () -> Void
     let makeWebView: @MainActor () -> WKWebView
@@ -16,7 +18,8 @@ struct WebAppView: View {
 
     var body: some View {
         ZStack {
-            WebPage(url: url, connected: connected, showOptions: showOptions, makeWebView: makeWebView) { success in
+            WebPage(url: url, connected: connected, visible: shown && !failed && phase != .background,
+                    showOptions: showOptions, makeWebView: makeWebView) { success in
                 loading = false
                 failed = !success
                 if success {
@@ -69,6 +72,7 @@ struct WebAppView: View {
 private struct WebPage: UIViewRepresentable {
     let url: URL
     let connected: Bool
+    let visible: Bool
     let showOptions: () -> Void
     let makeWebView: @MainActor () -> WKWebView
     let completion: (Bool) -> Void
@@ -77,6 +81,10 @@ private struct WebPage: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let web = makeWebView()
+        if url.absoluteString == "http://127.0.0.1:3200/" {
+            web.configuration.userContentController.addScriptMessageHandler(
+                context.coordinator.dictation, contentWorld: .page, name: "mosaicDictation")
+        }
         web.navigationDelegate = context.coordinator
         web.scrollView.delaysContentTouches = false
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.options))
@@ -89,17 +97,21 @@ private struct WebPage: UIViewRepresentable {
     }
 
     func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.dictation.enabled = visible && connected
         #if os(iOS)
         if !connected { web.endEditing(true) }
         #endif
     }
 
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.dictation.enabled = false
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "mosaicDictation", contentWorld: .page)
         web.navigationDelegate = nil
         web.stopLoading()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        let dictation = MosaicDictation()
         let completion: (Bool) -> Void
 
         let showOptions: () -> Void
@@ -107,7 +119,12 @@ private struct WebPage: UIViewRepresentable {
         @objc func options() { showOptions() }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            dictation.reset()
             completion(false)
+        }
+
+        func webView(_ web: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            dictation.reset()
         }
 
         init(showOptions: @escaping () -> Void, completion: @escaping (Bool) -> Void) {
