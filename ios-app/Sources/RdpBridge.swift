@@ -107,7 +107,7 @@ final class RdpBridge: ObservableObject {
     }
 
     func clearVpnSession(for vpn: VpnSettings) {
-        let cached = VpnCookieCache.loadAny()
+        let cached = VpnCookieCache.loadAnyForLogout()
         VpnCookieCache.clear()
         refreshWarmVpnSession(for: vpn)
         if let cached {
@@ -173,12 +173,10 @@ final class RdpBridge: ObservableObject {
         persistVpnSession: Bool = true
     ) {
         connectAttemptId &+= 1
-        signOutAttemptId &+= 1
         let attemptId = connectAttemptId
         cancelInFlightAuth()
         customError = nil
         signOutNotice = nil
-        isSigningOutVpn = false
         activeVpnGateway = nil
         activeVpnCookie = nil
         mfaCode = nil
@@ -239,7 +237,7 @@ final class RdpBridge: ObservableObject {
         mfaCode = nil
         isAuthenticatingBiometrics = false
 
-        let cached = signOutVpn ? VpnCookieCache.loadAny() : nil
+        let cached = signOutVpn ? VpnCookieCache.loadAnyForLogout() : nil
         let logoutGateway = activeVpnGateway ?? cached?.gatewayURL
         let logoutCookie = activeVpnCookie ?? cached?.cookie
         activeVpnGateway = nil
@@ -307,7 +305,7 @@ final class RdpBridge: ObservableObject {
             case .success:
                 self.signOutNotice = nil
             case .failure:
-                self.signOutNotice = "Cleared local VPN session, but couldn’t reach the gateway to confirm sign-out. The server session will expire automatically."
+                self.signOutNotice = "Cleared local VPN session, but couldn’t reach the gateway to end the server session. It will expire automatically."
             }
         }
     }

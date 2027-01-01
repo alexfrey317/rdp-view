@@ -28,10 +28,7 @@ enum TOTP {
                 return nil
             }
             let params = Dictionary(
-                items.compactMap { item -> (String, String)? in
-                    guard let v = item.value else { return nil }
-                    return (item.name.lowercased(), v)
-                },
+                items.map { item in (item.name.lowercased(), item.value ?? "") },
                 uniquingKeysWith: { _, latest in latest }
             )
             guard let secretStr = params["secret"], let secret = decodeBase32(secretStr) else {

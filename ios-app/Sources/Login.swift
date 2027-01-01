@@ -99,10 +99,11 @@ enum VpnCookieCache {
         return CachedSession(gatewayURL: targetGateway, cookie: entry.cookie)
     }
 
-    static func loadAny() -> CachedSession? {
+    /// Loads any stored session cookie regardless of local reuse `maxAge`, so sign-out still
+    /// attempts gateway revocation for sessions past the 25-minute reuse window.
+    static func loadAnyForLogout() -> CachedSession? {
         guard let data = try? LoginStore.readRaw(account),
               let entry = try? JSONDecoder().decode(Entry.self, from: data),
-              Date().timeIntervalSince(entry.savedAt) < maxAge,
               !entry.cookie.isEmpty else {
             return nil
         }

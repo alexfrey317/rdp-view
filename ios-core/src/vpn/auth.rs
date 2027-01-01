@@ -482,6 +482,9 @@ pub async fn finish_sso(
             gateway_url: final_origin,
         });
     }
+    if let Some(err) = parsed.error_message.filter(|s| !s.trim().is_empty()) {
+        return Err(format!("VPN auth rejected: {}", err.trim()));
+    }
     if let Some(cookie) = cookies
         .iter()
         .rev()
@@ -496,9 +499,6 @@ pub async fn finish_sso(
             cookie,
             gateway_url: final_origin,
         });
-    }
-    if let Some(err) = parsed.error_message.filter(|s| !s.trim().is_empty()) {
-        return Err(format!("VPN auth rejected: {}", err.trim()));
     }
     Err(format!(
         "VPN auth did not return a session token (HTTP {})",

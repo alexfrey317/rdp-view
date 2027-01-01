@@ -166,7 +166,7 @@ struct ContentView: View {
                         }
 
                         if bridge.isSigningOutVpn {
-                            statusBanner(icon: "lock.slash.fill", text: "Confirming VPN sign-out with gateway…", tint: .indigo)
+                            statusBanner(icon: "lock.slash.fill", text: "Signing out of VPN gateway…", tint: .indigo)
                         } else if let signOutNotice = bridge.signOutNotice, !signOutNotice.isEmpty {
                             statusBanner(icon: "exclamationmark.shield.fill", text: signOutNotice, tint: .orange)
                         }
