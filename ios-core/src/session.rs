@@ -420,7 +420,9 @@ async fn run_session_inner<T: RdpTransport>(
     let ConnectedStream {
         stream,
         client_addr,
-    } = transport.connect(&params.host, params.port, &handle).await?;
+    } = transport
+        .connect(&params.host, params.port, &handle)
+        .await?;
 
     let (dvc_event_tx, mut dvc_event_rx) = mpsc::unbounded_channel::<DvcEvent>();
     let drdynvc = DrdynvcClient::new().with_dynamic_channel(RdpViewDvc::new(dvc_event_tx));

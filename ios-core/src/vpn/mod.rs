@@ -36,7 +36,9 @@ impl GatewayUrl {
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
-            return Err("VPN gateway URL contains invalid whitespace or control characters".to_string());
+            return Err(
+                "VPN gateway URL contains invalid whitespace or control characters".to_string(),
+            );
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") {
@@ -186,7 +188,12 @@ pub async fn connect_tls_stream(
         TcpStream::connect((gateway.host.as_str(), gateway.port)),
     )
     .await
-    .map_err(|_| format!("timed out connecting to VPN gateway {}", gateway.host_header()))?
+    .map_err(|_| {
+        format!(
+            "timed out connecting to VPN gateway {}",
+            gateway.host_header()
+        )
+    })?
     .map_err(|e| format!("VPN gateway TCP connect failed: {e}"))?;
     let _ = tcp.set_nodelay(true);
 
@@ -317,7 +324,9 @@ mod tests {
             "https://vpn.example.test:8443/group?retry=1"
         );
         assert_eq!(
-            g2.resolve_redirect("//node2.example.test/auth").unwrap().full_url(),
+            g2.resolve_redirect("//node2.example.test/auth")
+                .unwrap()
+                .full_url(),
             "https://node2.example.test/auth"
         );
         assert_eq!(
@@ -417,7 +426,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(cross_err.contains("cross-origin"), "unexpected error: {cross_err}");
+        assert!(
+            cross_err.contains("cross-origin"),
+            "unexpected error: {cross_err}"
+        );
 
         let session = auth::finish_sso(
             &gw,
@@ -566,9 +578,11 @@ mod tests {
             let (tcp2, _) = listener.accept().await.unwrap();
             let mut tls2 = acceptor.accept(tcp2).await.unwrap();
             let _ = tls2.read(&mut buf).await.unwrap();
-            tls2.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            tls2.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
             let _ = tls2.shutdown().await;
         });
 

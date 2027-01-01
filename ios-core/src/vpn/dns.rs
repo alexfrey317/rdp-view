@@ -31,7 +31,10 @@ pub fn candidate_names(
 
     let mut out = Vec::new();
     let mut push_unique = |name: String| {
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&name)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+        {
             out.push(name);
         }
     };
@@ -39,7 +42,10 @@ pub fn candidate_names(
     if clean.contains('.') {
         push_unique(clean.to_string());
         for d in domains {
-            if !clean.to_ascii_lowercase().ends_with(&format!(".{}", d.to_ascii_lowercase())) {
+            if !clean
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", d.to_ascii_lowercase()))
+            {
                 push_unique(format!("{clean}.{d}"));
             }
         }
@@ -78,11 +84,7 @@ pub fn build_a_query(tx_id: u16, name: &str) -> Result<Vec<u8>, String> {
     Ok(pkt)
 }
 
-pub fn parse_a_response(
-    tx_id: u16,
-    queried_name: &str,
-    packet: &[u8],
-) -> Result<DnsReply, String> {
+pub fn parse_a_response(tx_id: u16, queried_name: &str, packet: &[u8]) -> Result<DnsReply, String> {
     if packet.len() < 12 {
         return Err("DNS response shorter than 12-byte header".to_string());
     }
@@ -165,7 +167,10 @@ pub fn parse_a_response(
         pos = rdata_end;
     }
 
-    let mut target = queried_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut target = queried_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     for _ in 0..8 {
         if let Some((_, ip)) = a_records.iter().find(|(owner, _)| owner == &target) {
             return Ok(DnsReply::Found(*ip));
@@ -258,7 +263,18 @@ mod tests {
         resp.extend_from_slice(b"\x05alias\x04corp\x07example\x00");
         resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
         // Answer 1: pointer to offset 12, CNAME -> real.corp.example (compressing corp.example at offset 18)
-        resp.extend_from_slice(&[0xc0, qname_offset as u8, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60]);
+        resp.extend_from_slice(&[
+            0xc0,
+            qname_offset as u8,
+            0x00,
+            0x05,
+            0x00,
+            0x01,
+            0,
+            0,
+            0,
+            60,
+        ]);
         let cname_start = resp.len() + 2;
         resp.extend_from_slice(&[0x00, 0x07]); // rdlength = 7 (\x04real + 2-byte ptr)
         resp.extend_from_slice(&[4, b'r', b'e', b'a', b'l', 0xc0, (qname_offset + 6) as u8]);
@@ -329,7 +345,12 @@ mod tests {
         let names = candidate_names("box", Some("corp.example, ad.example  lab.example"), &[]);
         assert_eq!(
             names,
-            vec!["box.corp.example", "box.ad.example", "box.lab.example", "box"]
+            vec![
+                "box.corp.example",
+                "box.ad.example",
+                "box.lab.example",
+                "box"
+            ]
         );
     }
 }

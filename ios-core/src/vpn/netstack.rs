@@ -116,7 +116,10 @@ impl Device for ChannelDevice {
     type RxToken<'a> = VecRxToken;
     type TxToken<'a> = VecTxToken<'a>;
 
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
         Some((VecRxToken(pkt), VecTxToken(&mut self.tx_queue)))
     }
@@ -137,7 +140,11 @@ fn smol_now(epoch: StdInstant) -> SmolInstant {
     SmolInstant::from_millis(epoch.elapsed().as_millis() as i64)
 }
 
-fn create_interface(config: &CstpConfig, device: &mut ChannelDevice, now: SmolInstant) -> Interface {
+fn create_interface(
+    config: &CstpConfig,
+    device: &mut ChannelDevice,
+    now: SmolInstant,
+) -> Interface {
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     iface_cfg.random_seed = rand::random();
     let mut iface = Interface::new(iface_cfg, device, now);
@@ -233,9 +240,11 @@ where
         tcp_sock.set_timeout(Some(SmolDuration::from_secs(45)));
 
         let local_port = 49152 + (rand::random::<u16>() % 16383);
-        if let Err(e) =
-            tcp_sock.connect(iface.context(), (IpAddress::Ipv4(target_ip), target_port), local_port)
-        {
+        if let Err(e) = tcp_sock.connect(
+            iface.context(),
+            (IpAddress::Ipv4(target_ip), target_port),
+            local_port,
+        ) {
             if bg_handle.is_stopped() {
                 send_bye_if_needed(&mut cstp_writer, &bg_handle).await;
             }
@@ -631,7 +640,8 @@ async fn drive_tunnel<R, W>(
                 }
             }
             while sock.can_recv() && pending_to_app.len() < MAX_PENDING_APP_BYTES {
-                let space = (MAX_PENDING_APP_BYTES - pending_to_app.len()).min(tcp_rx_scratch.len());
+                let space =
+                    (MAX_PENDING_APP_BYTES - pending_to_app.len()).min(tcp_rx_scratch.len());
                 match sock.recv_slice(&mut tcp_rx_scratch[..space]) {
                     Ok(0) => break,
                     Ok(n) => pending_to_app.extend(&tcp_rx_scratch[..n]),
@@ -894,8 +904,14 @@ mod tests {
             cfg.random_seed = 42;
             let mut iface = Interface::new(cfg, &mut dev, smol_now(epoch));
             iface.update_ip_addrs(|addrs| {
-                let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Addr::new(10, 200, 5, 9)), 24));
-                let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Addr::new(10, 200, 0, 53)), 24));
+                let _ = addrs.push(IpCidr::new(
+                    IpAddress::Ipv4(Ipv4Addr::new(10, 200, 5, 9)),
+                    24,
+                ));
+                let _ = addrs.push(IpCidr::new(
+                    IpAddress::Ipv4(Ipv4Addr::new(10, 200, 0, 53)),
+                    24,
+                ));
             });
             let _ = iface
                 .routes_mut()
@@ -906,7 +922,9 @@ mod tests {
                 TcpSocketBuffer::new(vec![0u8; 65536]),
                 TcpSocketBuffer::new(vec![0u8; 65536]),
             );
-            tcp_srv.listen((IpAddress::Ipv4(Ipv4Addr::new(10, 200, 5, 9)), 3389)).unwrap();
+            tcp_srv
+                .listen((IpAddress::Ipv4(Ipv4Addr::new(10, 200, 5, 9)), 3389))
+                .unwrap();
             let tcp_h = sockets.add(tcp_srv);
 
             let mut udp_dns = UdpSocket::new(
@@ -997,8 +1015,13 @@ mod tests {
         let handle = SessionHandle::new(None);
 
         // Pass short hostname "workstation" -> resolved via Default-Domain "corp.example" -> 10.200.5.9!
-        let connected = open_vpn_tcp(ch, "workstation", 3389, &handle).await.unwrap();
-        assert_eq!(connected.client_addr.ip(), IpAddr::V4(Ipv4Addr::new(10, 200, 1, 50)));
+        let connected = open_vpn_tcp(ch, "workstation", 3389, &handle)
+            .await
+            .unwrap();
+        assert_eq!(
+            connected.client_addr.ip(),
+            IpAddr::V4(Ipv4Addr::new(10, 200, 1, 50))
+        );
 
         // Echo 512 KB (> 4x TCP_BUF_SIZE) across the virtual CSTP + smoltcp TCP stream
         // to exercise TX/RX window backpressure without dropping a single byte.
@@ -1195,10 +1218,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         handle.stop();
 
-        let result: Result<bool, String> = tokio::time::timeout(Duration::from_secs(3), server_task)
-            .await
-            .unwrap()
-            .unwrap();
+        let result: Result<bool, String> =
+            tokio::time::timeout(Duration::from_secs(3), server_task)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             result,
             Ok(true),

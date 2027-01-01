@@ -275,15 +275,33 @@ pub fn parse_config_auth(xml: &str) -> Result<ParsedConfigAuth, String> {
                 let text = quick_xml::escape::unescape(e.as_ref())
                     .map_err(|err| format!("XML entity unescape error: {err}"))?
                     .into_owned();
-                append_text(&mut out, &stack, &text, in_group_list_select, &mut current_option_text);
+                append_text(
+                    &mut out,
+                    &stack,
+                    &text,
+                    in_group_list_select,
+                    &mut current_option_text,
+                );
             }
             Event::GeneralRef(ref e) => {
                 let text = resolve_entity(e.as_ref())?;
-                append_text(&mut out, &stack, &text, in_group_list_select, &mut current_option_text);
+                append_text(
+                    &mut out,
+                    &stack,
+                    &text,
+                    in_group_list_select,
+                    &mut current_option_text,
+                );
             }
             Event::CData(ref e) => {
                 let text = e.as_ref();
-                append_text(&mut out, &stack, text, in_group_list_select, &mut current_option_text);
+                append_text(
+                    &mut out,
+                    &stack,
+                    text,
+                    in_group_list_select,
+                    &mut current_option_text,
+                );
             }
             _ => {}
         }
@@ -546,8 +564,14 @@ async fn post_xml_with_redirects(
             headers.push(("Cookie", cookie_hdr.as_str()));
         }
         let resp = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
-            write_http_request(&mut stream, "POST", &current.path, &headers, xml_body.as_bytes())
-                .await?;
+            write_http_request(
+                &mut stream,
+                "POST",
+                &current.path,
+                &headers,
+                xml_body.as_bytes(),
+            )
+            .await?;
             read_http_response(&mut stream).await
         })
         .await
@@ -585,7 +609,9 @@ async fn post_xml_with_redirects(
             };
             let next = current.resolve_redirect(loc)?;
             if !allow_cross_host_redirect && !same_origin(&current, &next) {
-                return Err("refusing cross-origin redirect during VPN SSO token exchange".to_string());
+                return Err(
+                    "refusing cross-origin redirect during VPN SSO token exchange".to_string(),
+                );
             }
             current = next;
             continue;
@@ -652,14 +678,22 @@ mod tests {
         let parsed = parse_config_auth(xml).unwrap();
         assert_eq!(
             parsed.sso_login_url.as_deref(),
-            Some("https://vpn.example.test/+CSCOE+/saml/sp/login?tgname=AnyConnect_SAML&acsamlcap=v2")
+            Some(
+                "https://vpn.example.test/+CSCOE+/saml/sp/login?tgname=AnyConnect_SAML&acsamlcap=v2"
+            )
         );
         assert_eq!(
             parsed.sso_login_final_url.as_deref(),
             Some("https://vpn.example.test/+CSCOE+/saml_ac_login.html")
         );
-        assert_eq!(parsed.sso_token_cookie_name.as_deref(), Some("acSamlv2Token"));
-        assert_eq!(parsed.sso_error_cookie_name.as_deref(), Some("acSamlv2Error"));
+        assert_eq!(
+            parsed.sso_token_cookie_name.as_deref(),
+            Some("acSamlv2Token")
+        );
+        assert_eq!(
+            parsed.sso_error_cookie_name.as_deref(),
+            Some("acSamlv2Error")
+        );
         assert_eq!(parsed.sso_input_name.as_deref(), Some("sso-token"));
         assert_eq!(parsed.form_action.as_deref(), Some("/auth"));
         assert_eq!(
@@ -668,7 +702,11 @@ mod tests {
         );
         assert!(parsed.opaque_xml.starts_with(r#"<opaque is-for="sg">"#));
         assert!(parsed.opaque_xml.ends_with("</opaque>"));
-        assert!(parsed.opaque_xml.contains("<aggauth-handle>123456</aggauth-handle>"));
+        assert!(
+            parsed
+                .opaque_xml
+                .contains("<aggauth-handle>123456</aggauth-handle>")
+        );
     }
 
     #[test]

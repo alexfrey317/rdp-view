@@ -379,4 +379,3 @@ pub unsafe extern "C" fn rdpview_vpn_confirm_logout(
         }),
     }
 }
-

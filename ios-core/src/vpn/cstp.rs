@@ -1,9 +1,9 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use super::auth::USER_AGENT;
 use super::http::{BufferedStream, is_tls_unclean_eof, parse_response_head, write_http_request};
@@ -80,10 +80,7 @@ pub async fn connect_cstp<S: AsyncRead + AsyncWrite + Unpin>(
         ("Cookie", cookie_header.as_str()),
         ("X-CSTP-Version", "1"),
         ("X-CSTP-Hostname", "rdpview-ios"),
-        (
-            "X-CSTP-Protocol",
-            "Copyright (c) 2004 Cisco Systems, Inc.",
-        ),
+        ("X-CSTP-Protocol", "Copyright (c) 2004 Cisco Systems, Inc."),
         ("X-CSTP-Base-MTU", "1406"),
         ("X-CSTP-MTU", "1300"),
         ("X-CSTP-Address-Type", "IPv4"),
@@ -159,7 +156,11 @@ pub async fn connect_cstp<S: AsyncRead + AsyncWrite + Unpin>(
     for raw in head.headers_named("x-cstp-split-dns") {
         for token in raw.split(|c: char| c.is_ascii_whitespace() || c == ',') {
             let domain = token.trim().trim_matches('.').to_string();
-            if !domain.is_empty() && !split_dns.iter().any(|d: &String| d.eq_ignore_ascii_case(&domain)) {
+            if !domain.is_empty()
+                && !split_dns
+                    .iter()
+                    .any(|d: &String| d.eq_ignore_ascii_case(&domain))
+            {
                 split_dns.push(domain);
             }
         }

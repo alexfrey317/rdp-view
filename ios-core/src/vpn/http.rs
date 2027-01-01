@@ -414,7 +414,9 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let writer = tokio::spawn(async move {
             server
-                .write_all(b"HTTP/1.1 200 CONNECTED\r\nX-CSTP-MTU: 1300\r\n\r\nSTF\x01\x00\x00\x07\x00")
+                .write_all(
+                    b"HTTP/1.1 200 CONNECTED\r\nX-CSTP-MTU: 1300\r\n\r\nSTF\x01\x00\x00\x07\x00",
+                )
                 .await
                 .unwrap();
         });
@@ -433,7 +435,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_response_rejects_overflowing_chunk_length() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n";
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n";
         let mut s = BufferedStream::new(std::io::Cursor::new(raw.to_vec()));
         let err = read_http_response(&mut s).await.unwrap_err();
         assert!(err.contains("too large"), "unexpected error: {err}");
