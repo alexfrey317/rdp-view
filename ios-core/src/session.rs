@@ -506,6 +506,34 @@ fn suppress_only_when_negotiated() {
     assert!(frame.ends_with(&[0x23, 0, 0, 0, 0, 0, 0, 0]));
 }
 
+fn check_session_status(output: ActiveStageOutput) -> Result<(), String> {
+    use ironrdp_pdu::rdp::session_info::{
+        LogonErrorNotificationData as Data, LogonErrorNotificationDataErrorCode as Code,
+        LogonErrorNotificationType as Kind,
+    };
+    match output {
+        ActiveStageOutput::Terminate(reason) => Err(format!("RDP session ended: {reason}")),
+        ActiveStageOutput::LogonErrors(info)
+            if matches!(
+                info.error_type,
+                Kind::AccessDenied | Kind::NoPermission | Kind::SessionTerminate
+            ) || matches!(info.error_type, Kind::NtStatus(code) if code >= 0xc0000000)
+                || matches!(
+                    info.error_data,
+                    Data::ErrorCode(
+                        Code::FailedBadPassword | Code::FailedUpdatePassword | Code::FailedOther
+                    )
+                ) =>
+        {
+            Err("Windows logon failed".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod login_tests;
+
 async fn run_session_inner<T: RdpTransport>(
     params: ConnectParams,
     transport: T,
@@ -595,9 +623,14 @@ async fn run_session_inner<T: RdpTransport>(
     let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
     let mut next_stream_id = 1u32;
     let mut dvc_channel_id: Option<u32> = None;
+    let bridge_timeout = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(bridge_timeout);
 
     loop {
         tokio::select! {
+            _ = &mut bridge_timeout, if dvc_channel_id.is_none() => {
+                return Err("windows bridge timeout".into());
+            }
             accepted = async { incoming.as_mut()?.recv().await }, if incoming.is_some() => {
                 let (sock, port) = accepted.ok_or("loopback accept failed")?;
                 open_stream(sock, port, next_stream_id, &streams, &out_frame_tx);
@@ -615,6 +648,7 @@ async fn run_session_inner<T: RdpTransport>(
                         handle.set_status("ready");
                     }
                     DvcEvent::Closed => {
+                        bridge_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(30));
                         dvc_channel_id = None;
                         incoming = None;
                         // Never carry writes or unaccepted sockets across a bridge outage.
@@ -670,12 +704,7 @@ async fn run_session_inner<T: RdpTransport>(
                                 .await
                                 .map_err(|e| format!("tls write response: {e}"))?;
                         }
-                        ActiveStageOutput::Terminate(reason) => {
-                            // Explicit server termination includes login denials.
-                            // Only a transport failure should trigger reconnect.
-                            return Err(format!("RDP session ended: {reason}"));
-                        }
-                        _ => {}
+                        other => check_session_status(other)?,
                     }
                 }
             }

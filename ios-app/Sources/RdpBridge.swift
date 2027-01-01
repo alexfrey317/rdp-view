@@ -128,7 +128,7 @@ final class RdpBridge: ObservableObject {
     }
 
     var isBusy: Bool {
-        !["idle", "disconnected"].contains(status) && !status.hasPrefix("error")
+        retryID != nil || (!["idle", "disconnected"].contains(status) && !status.hasPrefix("error"))
     }
 
     var canRevealAuthPage: Bool {
@@ -155,6 +155,9 @@ final class RdpBridge: ObservableObject {
             let trimmed = detail.hasSuffix(".") ? detail : "\(detail)."
             return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
         }
+        if Self.isChannelFailure(lower) {
+            return "Windows accepted the sign-in, but the workspace connection dropped. Tap Connect to try again."
+        }
         return "Connection failed. Check your VPN, workstation and sign-in."
     }
 
@@ -164,11 +167,14 @@ final class RdpBridge: ObservableObject {
 
     private var resumeAllowed = false
     private var retries = 0
+    private var readySince: TimeInterval?
     private static let retryMilliseconds = [0, 500, 1000, 2000, 4000, 8000, 12000]
 
     var retryID: UInt64? {
-        guard hasWorkspace, resumeAllowed, retries < Self.retryMilliseconds.count,
-              Self.isTransportLoss(status) else { return nil }
+        // Fresh SSO clears the previous page. The active RDP loop can fail
+        // before Swift observes ready, even though Windows accepted the login.
+        guard resumeAllowed, retries < Self.retryMilliseconds.count,
+              Self.isChannelFailure(status) || (hasWorkspace && Self.isTransportLoss(status)) else { return nil }
         return connectAttemptId
     }
 
@@ -177,16 +183,40 @@ final class RdpBridge: ObservableObject {
         return UInt64(Self.retryMilliseconds[retries]) * 1_000_000
     }
 
-    // Only retry transport loss. Never retry an NLA rejection or certificate error.
+    // These are emitted only after connect_finalize. Explicit termination
+    // and authentication errors must still stop the retry loop.
+    private static func isChannelFailure(_ status: String) -> Bool {
+        ["error: read_pdu:", "error: active_stage process:", "error: tls write response:",
+         "error: tls write:", "error: loopback reconnect failed",
+         "error: windows bridge timeout"].contains(where: status.hasPrefix)
+    }
+
     private static func isTransportLoss(_ status: String) -> Bool {
         if status == "disconnected" { return true }
         guard status.hasPrefix("error: ") else { return false }
         let reason = status.dropFirst(7).lowercased()
-        return ["read_pdu:", "tls write", "tcp connect:", "vpn gateway tcp connect failed:",
+        return ["tls write", "tcp connect:", "vpn gateway tcp connect failed:",
                 "vpn transport:", "vpn server unavailable:", "timed out connecting",
                 "dns timeout", "virtual tcp connect failed:",
                 "tcp connection", "vpn tcp connection", "cstp connection closed",
                 "tls handshake timed out"].contains(where: reason.hasPrefix)
+    }
+
+    private func updateRecovery(_ next: String, now: TimeInterval) {
+        let failed = next.hasPrefix("error")
+        if next == "ready" {
+            readySince = now
+        } else {
+            // A channel that opens and immediately closes must still
+            // exhaust the backoff budget.
+            if let readySince, now - readySince >= 5 {
+                retries = 0
+            }
+            readySince = nil
+            if (failed || next == "disconnected") && retryID == nil {
+                localPort = 0
+            }
+        }
     }
 
     func revealInteractiveAuth() {
@@ -207,6 +237,7 @@ final class RdpBridge: ObservableObject {
         persistVpnSession: Bool = true
     ) {
         let resuming = retryID != nil
+        readySince = nil
         if resuming {
             retries += 1
         } else {
@@ -603,11 +634,8 @@ final class RdpBridge: ObservableObject {
             }
             record(failed ? "failed" : next)
             status = next
-            if next == "ready" {
-                retries = 0
-            } else if (failed || next == "disconnected") && retryID == nil {
-                localPort = 0
-            }
+            updateRecovery(next, now: ProcessInfo.processInfo.systemUptime)
+            if retryID != nil { stageDetail = "Reconnecting to the workspace…" }
             applyStage(for: next)
         }
         if status == "ready" && localPort == 0 {
