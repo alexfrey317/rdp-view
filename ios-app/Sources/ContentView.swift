@@ -52,11 +52,28 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.88), value: bridge.hasWorkspace)
         .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: bridge.isBusy)
         .tint(.indigo)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let message = bridge.signOutNotice {
+                HStack {
+                    Label(message, systemImage: "exclamationmark.shield.fill")
+                        .font(.callout)
+                    Button {
+                        bridge.signOutNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Dismiss sign-out notice")
+                }
+                .padding(.leading)
+                .background(.regularMaterial)
+            }
+        }
         .onAppear {
             guard !loaded else { return }
             loaded = true
             vpn = LoginStore.loadVpnSettings()
-            bridge.refreshWarmVpnSession(for: vpn)
+            bridge.refreshVpnSession(for: vpn)
             do {
                 if let stored = try LoginStore.load() {
                     login = stored
@@ -73,7 +90,7 @@ struct ContentView: View {
         .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
         .onChange(of: phase) { newPhase in
             if newPhase == .active {
-                bridge.refreshWarmVpnSession(for: vpn)
+                bridge.refreshVpnSession(for: vpn)
             }
             resume(active: newPhase == .active)
         }
@@ -91,8 +108,9 @@ struct ContentView: View {
             ConnectionSettingsSheet(
                 login: $login,
                 vpn: $vpn,
+                hasCachedVpnSession: bridge.hasCachedVpnSession,
                 onSave: saveUpdatedSettings,
-                onClearVpnSession: { bridge.clearVpnSession(for: vpn) },
+                onClearVpnSession: bridge.clearVpnSession,
                 onForgetAll: forgetAll
             )
         }
@@ -167,8 +185,6 @@ struct ContentView: View {
 
                         if bridge.isSigningOutVpn {
                             statusBanner(icon: "lock.slash.fill", text: "Signing out of VPN gateway…", tint: .indigo)
-                        } else if let signOutNotice = bridge.signOutNotice, !signOutNotice.isEmpty {
-                            statusBanner(icon: "exclamationmark.shield.fill", text: signOutNotice, tint: .orange)
                         }
 
                         if bridge.status.hasPrefix("error") {
@@ -689,8 +705,8 @@ struct ContentView: View {
                 HStack(spacing: 12) {
                     Button("Edit Settings") { showSettings = true }
                         .font(.caption.weight(.semibold))
-                    if vpn.enabled && bridge.hasWarmVpnSession {
-                        Button("Clear VPN Session") { bridge.clearVpnSession(for: vpn) }
+                    if bridge.hasCachedVpnSession {
+                        Button("Clear VPN Session") { bridge.clearVpnSession() }
                             .font(.caption.weight(.semibold))
                     }
                 }
@@ -852,11 +868,11 @@ struct ContentView: View {
             }
         }
         if gatewayChanged {
-            bridge.clearVpnSession(for: newVpn)
+            bridge.clearVpnSession()
         }
         try LoginStore.save(newLogin)
         try LoginStore.saveVpnSettings(newVpn)
-        bridge.refreshWarmVpnSession(for: newVpn)
+        bridge.refreshVpnSession(for: newVpn)
         saved = true
         notice = ""
     }

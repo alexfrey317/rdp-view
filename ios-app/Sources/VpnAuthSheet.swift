@@ -32,6 +32,7 @@ struct HostedWebView: UIViewRepresentable {
 struct ConnectionSettingsSheet: View {
     @Binding var login: Login
     @Binding var vpn: VpnSettings
+    let hasCachedVpnSession: Bool
     let onSave: (
         _ login: Login,
         _ vpn: VpnSettings,
@@ -51,11 +52,11 @@ struct ConnectionSettingsSheet: View {
     @State private var saving = false
     @State private var errorMessage = ""
     @State private var confirmForget = false
-    @State private var hasWarmSession = false
 
     init(
         login: Binding<Login>,
         vpn: Binding<VpnSettings>,
+        hasCachedVpnSession: Bool,
         onSave: @escaping (
             _ login: Login,
             _ vpn: VpnSettings,
@@ -68,6 +69,7 @@ struct ConnectionSettingsSheet: View {
     ) {
         self._login = login
         self._vpn = vpn
+        self.hasCachedVpnSession = hasCachedVpnSession
         self.onSave = onSave
         self.onClearVpnSession = onClearVpnSession
         self.onForgetAll = onForgetAll
@@ -171,11 +173,10 @@ struct ConnectionSettingsSheet: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-                if draftVpn.enabled && hasWarmSession {
-                    Section("Active VPN Session") {
+                if hasCachedVpnSession {
+                    Section("Stored VPN Session") {
                         Button("Clear Cached VPN Session") {
                             onClearVpnSession()
-                            hasWarmSession = false
                         }
                     }
                 }
@@ -207,12 +208,6 @@ struct ConnectionSettingsSheet: View {
                     .fontWeight(.semibold)
                     .disabled(!canSave)
                 }
-            }
-            .onAppear {
-                hasWarmSession = VpnCookieCache.hasWarmSession(
-                    forGateway: draftVpn.normalizedGateway,
-                    username: draftVpn.username
-                )
             }
             .confirmationDialog(
                 "Remove all saved workstation and VPN credentials from this iPhone?",

@@ -44,6 +44,7 @@ final class RdpBridge: ObservableObject {
     @Published var usingVpn: Bool = false
     @Published var reusedVpnSession: Bool = false
     @Published var hasWarmVpnSession: Bool = false
+    @Published private(set) var hasCachedVpnSession = false
     @Published var isAuthenticatingBiometrics: Bool = false
     @Published var localPort: UInt16 = 0
     @Published var reloadToken = UUID()
@@ -101,15 +102,22 @@ final class RdpBridge: ObservableObject {
         print("RDPView \(stage) +\(elapsed) ms")
     }
 
-    func refreshWarmVpnSession(for vpn: VpnSettings) {
+    func refreshVpnSession(for vpn: VpnSettings) {
         hasWarmVpnSession = vpn.enabled
             && VpnCookieCache.hasWarmSession(forGateway: vpn.normalizedGateway, username: vpn.username)
+        // Reuse expires before the gateway session necessarily does.
+        hasCachedVpnSession = hasWarmVpnSession || VpnCookieCache.loadAnyForLogout() != nil
     }
 
-    func clearVpnSession(for vpn: VpnSettings) {
-        let cached = VpnCookieCache.loadAnyForLogout()
+    private func discardCachedVpnSession() {
         VpnCookieCache.clear()
-        refreshWarmVpnSession(for: vpn)
+        hasWarmVpnSession = false
+        hasCachedVpnSession = false
+    }
+
+    func clearVpnSession() {
+        let cached = VpnCookieCache.loadAnyForLogout()
+        discardCachedVpnSession()
         if let cached {
             confirmVpnLogout(sessionId: 0, gateway: cached.gatewayURL, cookie: cached.cookie)
         }
@@ -176,7 +184,6 @@ final class RdpBridge: ObservableObject {
         let attemptId = connectAttemptId
         cancelInFlightAuth()
         customError = nil
-        signOutNotice = nil
         activeVpnGateway = nil
         activeVpnCookie = nil
         mfaCode = nil
@@ -214,6 +221,7 @@ final class RdpBridge: ObservableObject {
         if attempt.persistVpnSession,
            let cached = VpnCookieCache.load(forGateway: gateway, username: vpn.username) {
             hasWarmVpnSession = true
+            hasCachedVpnSession = true
             reusedVpnSession = true
             usedCachedCookie = true
             stage = .tunnel
@@ -245,8 +253,7 @@ final class RdpBridge: ObservableObject {
 
         if signOutVpn || !persistVpnSession {
             if signOutVpn {
-                VpnCookieCache.clear()
-                hasWarmVpnSession = false
+                discardCachedVpnSession()
             }
             let hasCookieToRevoke = logoutGateway != nil && logoutCookie != nil
             if usingVpn || hasCookieToRevoke {
@@ -305,7 +312,7 @@ final class RdpBridge: ObservableObject {
             case .success:
                 self.signOutNotice = nil
             case .failure:
-                self.signOutNotice = "Cleared local VPN session, but couldn’t reach the gateway to end the server session. It will expire automatically."
+                self.signOutNotice = "The VPN gateway didn’t confirm sign-out. Your previous session may still be active."
             }
         }
     }
@@ -431,7 +438,7 @@ final class RdpBridge: ObservableObject {
                         resolvedGateway: session.gatewayURL,
                         cookie: session.cookie
                     )
-                    self.hasWarmVpnSession = true
+                    self.refreshVpnSession(for: attempt.vpn)
                 } else {
                     self.hasWarmVpnSession = false
                 }
@@ -515,8 +522,7 @@ final class RdpBridge: ObservableObject {
             activeVpnGateway = nil
             activeVpnCookie = nil
             rdpview_stop_keep_vpn()
-            VpnCookieCache.clear()
-            hasWarmVpnSession = false
+            discardCachedVpnSession()
             prepared = nil
             record("cached vpn cookie expired, re-authenticating")
             startVpnAuthentication(
@@ -532,8 +538,7 @@ final class RdpBridge: ObservableObject {
             if next == "error: vpn auth expired" {
                 activeVpnGateway = nil
                 activeVpnCookie = nil
-                VpnCookieCache.clear()
-                hasWarmVpnSession = false
+                discardCachedVpnSession()
             }
             if failed || next == "disconnected" {
                 prepared = nil
