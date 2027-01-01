@@ -4,6 +4,7 @@ import WebKit
 struct WebAppView: View {
     let url: URL
     let name: String
+    let connected: Bool
     let showOptions: () -> Void
     let disconnect: () -> Void
     let makeWebView: @MainActor () -> WKWebView
@@ -11,13 +12,17 @@ struct WebAppView: View {
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
+    @State private var opened = false
 
     var body: some View {
         ZStack {
-            WebPage(url: url, showOptions: showOptions, makeWebView: makeWebView) { success in
+            WebPage(url: url, connected: connected, showOptions: showOptions, makeWebView: makeWebView) { success in
                 loading = false
                 failed = !success
-                if success { loaded() }
+                if success {
+                    opened = true
+                    loaded()
+                }
             }
             .id(attempt)
             .opacity(loading || failed ? 0 : 1)
@@ -42,6 +47,15 @@ struct WebAppView: View {
                 }
             }
         }
+        .onChange(of: connected) { online in
+            // Only retry the initial GET. A loaded page owns its own reconnect
+            // logic and may have unsent edits or an ambiguous submission.
+            if online && !opened {
+                loading = true
+                failed = false
+                attempt += 1
+            }
+        }
         .task(id: attempt) {
             try? await Task.sleep(nanoseconds: 20_000_000_000)
             if !Task.isCancelled && loading {
@@ -54,6 +68,7 @@ struct WebAppView: View {
 
 private struct WebPage: UIViewRepresentable {
     let url: URL
+    let connected: Bool
     let showOptions: () -> Void
     let makeWebView: @MainActor () -> WKWebView
     let completion: (Bool) -> Void
@@ -73,7 +88,11 @@ private struct WebPage: UIViewRepresentable {
         return web
     }
 
-    func updateUIView(_ web: WKWebView, context: Context) {}
+    func updateUIView(_ web: WKWebView, context: Context) {
+        #if os(iOS)
+        if !connected { web.endEditing(true) }
+        #endif
+    }
 
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
         web.navigationDelegate = nil
@@ -86,6 +105,10 @@ private struct WebPage: UIViewRepresentable {
         let showOptions: () -> Void
 
         @objc func options() { showOptions() }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            completion(false)
+        }
 
         init(showOptions: @escaping () -> Void, completion: @escaping (Bool) -> Void) {
             self.showOptions = showOptions

@@ -31,13 +31,15 @@ struct ContentView: View {
     @State private var options = false
     @State private var showSettings = false
     @State private var loaded = false
-    @State private var wasReady = false
     @State private var opened = Set<WorkspaceApp>()
 
     var body: some View {
         Group {
             if bridge.hasWorkspace {
                 workspace
+                    .allowsHitTesting(bridge.status == "ready")
+                    .accessibilityHidden(bridge.status != "ready")
+                    .disabled(bridge.status != "ready")
                     .transition(.opacity)
                     .overlay(alignment: .top) {
                         if bridge.status != "ready" {
@@ -87,12 +89,18 @@ struct ContentView: View {
         .onOpenURL { url in
             if let next = WorkspaceApp(rawValue: url.host ?? "") { selectApp(next) }
         }
-        .onChange(of: bridge.status) { _ in resume(active: phase == .active) }
+        .task(id: phase == .active ? bridge.retryID : nil) {
+            guard phase == .active, saved, let id = bridge.retryID else { return }
+            do {
+                try await Task.sleep(nanoseconds: bridge.retryDelay)
+            } catch { return }
+            guard !Task.isCancelled, phase == .active, bridge.retryID == id else { return }
+            connect()
+        }
         .onChange(of: phase) { newPhase in
             if newPhase == .active {
                 bridge.refreshVpnSession(for: vpn)
             }
-            resume(active: newPhase == .active)
         }
         .sheet(isPresented: Binding(
             get: { bridge.interactiveAuthWebView != nil },
@@ -132,13 +140,14 @@ struct ContentView: View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text("Reconnecting…").font(.subheadline.weight(.medium))
+            Button("Cancel") { bridge.disconnect() }
+                .font(.subheadline.weight(.semibold))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.regularMaterial, in: Capsule())
         .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
         .padding(.top, 12)
-        .allowsHitTesting(false)
     }
 
     private func selectApp(_ next: WorkspaceApp) {
@@ -779,17 +788,6 @@ struct ContentView: View {
 
     // MARK: - Actions & Lifecycle
 
-    // iOS drops the session while the app is in the background. Bring it back without a tap,
-    // but only after a session that worked, so a rejected password is never retried.
-    private func resume(active: Bool) {
-        if bridge.status == "ready" { wasReady = true }
-        if bridge.status == "idle" { wasReady = false }
-        guard wasReady, saved, active,
-              bridge.status == "disconnected" || bridge.status.hasPrefix("error") else { return }
-        wasReady = false
-        connect()
-    }
-
     private func connect() {
         login.host = login.host.trimmingCharacters(in: .whitespacesAndNewlines)
         login.domain = login.domain.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -824,7 +822,7 @@ struct ContentView: View {
             setupTotpSecret = ""
         }
 
-        opened.removeAll()
+        if !bridge.hasWorkspace { opened.removeAll() }
         bridge.connect(
             host: login.host,
             port: 3389,
@@ -933,7 +931,7 @@ struct ContentView: View {
     @ViewBuilder
     private func page(_ name: String, port: UInt16, shown: Bool) -> some View {
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
-            WebAppView(url: url, name: name, showOptions: { options = true },
+            WebAppView(url: url, name: name, connected: bridge.status == "ready", showOptions: { options = true },
                        disconnect: { bridge.disconnect(signOutVpn: false) }, makeWebView: bridge.takeWebView) {
                 bridge.record("\(name) loaded")
             }

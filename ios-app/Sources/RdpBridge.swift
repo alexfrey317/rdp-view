@@ -158,9 +158,34 @@ final class RdpBridge: ObservableObject {
         return "Connection failed. Check your VPN, workstation and sign-in."
     }
 
-    // Keep the web view mounted across a temporary virtual channel interruption.
-    var hasWorkspace: Bool {
-        localPort != 0 && (status == "ready" || status == "waiting for windows bridge")
+    // A nonzero port means we have already reached an authenticated workspace.
+    // Both loopback origins stay reserved while the transport reconnects.
+    var hasWorkspace: Bool { localPort != 0 }
+
+    private var resumeAllowed = false
+    private var retries = 0
+    private static let retryMilliseconds = [0, 500, 1000, 2000, 4000, 8000, 12000]
+
+    var retryID: UInt64? {
+        guard hasWorkspace, resumeAllowed, retries < Self.retryMilliseconds.count,
+              Self.isTransportLoss(status) else { return nil }
+        return connectAttemptId
+    }
+
+    var retryDelay: UInt64 {
+        guard retryID != nil else { return 0 }
+        return UInt64(Self.retryMilliseconds[retries]) * 1_000_000
+    }
+
+    // Only retry transport loss. Never retry an NLA rejection or certificate error.
+    private static func isTransportLoss(_ status: String) -> Bool {
+        if status == "disconnected" { return true }
+        guard status.hasPrefix("error: ") else { return false }
+        let reason = status.dropFirst(7).lowercased()
+        return ["read_pdu:", "tls write", "tcp connect:", "vpn gateway tcp connect failed:",
+                "timed out connecting", "dns timeout", "virtual tcp connect failed:",
+                "tcp connection", "vpn tcp connection", "cstp connection closed",
+                "tls handshake timed out"].contains(where: reason.hasPrefix)
     }
 
     func revealInteractiveAuth() {
@@ -180,6 +205,14 @@ final class RdpBridge: ObservableObject {
         ephemeralApproval: VpnLoginApproval? = nil,
         persistVpnSession: Bool = true
     ) {
+        let resuming = retryID != nil
+        if resuming {
+            retries += 1
+        } else {
+            retries = 0
+            localPort = 0
+        }
+        resumeAllowed = persistVpnSession
         // A failed workstation connection can still own a non-reusable VPN session.
         if activeVpnCookie != nil && !self.persistVpnSession {
             disconnect()
@@ -192,7 +225,6 @@ final class RdpBridge: ObservableObject {
         activeVpnCookie = nil
         mfaCode = nil
         isAuthenticatingBiometrics = false
-        localPort = 0
         started = ProcessInfo.processInfo.systemUptime
         Self.current = self
         usingVpn = vpn.enabled
@@ -333,7 +365,7 @@ final class RdpBridge: ObservableObject {
             return
         }
         // Navigation waits for the authenticated channel. Only WebKit starts early.
-        prepared = Self.makeWebView()
+        if !hasWorkspace { prepared = Self.makeWebView() }
     }
 
     private func startVpnRdp(_ attempt: PendingConnect, gateway: String, cookie: String) {
@@ -364,10 +396,12 @@ final class RdpBridge: ObservableObject {
             fail("Invalid VPN or workstation configuration.")
             return
         }
-        prepared = Self.makeWebView()
+        if !hasWorkspace { prepared = Self.makeWebView() }
     }
 
     private func startVpnAuthentication(_ attempt: PendingConnect, configuredGateway: String, attemptId: UInt64) {
+        // A fresh SSO login can select a different identity. Drop the old page first.
+        localPort = 0
         status = "authenticating vpn"
         reusedVpnSession = false
         usedCachedCookie = false
@@ -509,6 +543,7 @@ final class RdpBridge: ObservableObject {
         isAuthenticatingBiometrics = false
         prepared = nil
         pending = nil
+        localPort = 0
         customError = message
         status = "error: \(message)"
         record("failed")
@@ -567,6 +602,11 @@ final class RdpBridge: ObservableObject {
             }
             record(failed ? "failed" : next)
             status = next
+            if next == "ready" {
+                retries = 0
+            } else if (failed || next == "disconnected") && retryID == nil {
+                localPort = 0
+            }
             applyStage(for: next)
         }
         if status == "ready" && localPort == 0 {
