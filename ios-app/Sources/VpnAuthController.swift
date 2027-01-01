@@ -96,9 +96,13 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         self.onRequireInteractive = onRequireInteractive
     }
 
-    func authenticate() async throws -> VpnAuthSession {
-        onStatus("Contacting VPN gateway…")
-        let challenge = try await Self.beginSso(gatewayURL: gatewayURL)
+    func authenticate(challenge prefetched: VpnSsoChallenge?) async throws -> VpnAuthSession {
+        let challenge: VpnSsoChallenge
+        if let prefetched {
+            challenge = prefetched
+        } else {
+            challenge = try await Self.beginSso(gatewayURL: gatewayURL)
+        }
         try Task.checkCancellation()
         guard let loginURLString = challenge.login_url,
               let loginURL = URL(string: loginURLString),
@@ -145,8 +149,9 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
     // MARK: - Rust FFI SSO Calls
 
-    private static func beginSso(gatewayURL: String) async throws -> VpnSsoChallenge {
-        try await Task.detached(priority: .userInitiated) {
+    static func beginSso(gatewayURL: String) async throws -> VpnSsoChallenge {
+        try Task.checkCancellation()
+        return try await Task.detached(priority: .userInitiated) {
             let rawPtr = gatewayURL.withCString { rdpview_vpn_sso_begin($0) }
             guard let rawPtr else { throw VpnAuthError.failed("Empty response from VPN init.") }
             defer { rdpview_free_string(rawPtr) }
@@ -244,7 +249,13 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
                     }
                 }
 
-                pollTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+                // Entra swaps forms in place without firing didFinish. React quickly during
+                // the initial automated flow, then back off for interactive sign-in or MFA.
+                let fastUntil = ProcessInfo.processInfo.systemUptime + 14
+                pollTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] timer in
+                    if ProcessInfo.processInfo.systemUptime >= fastUntil {
+                        timer.fireDate = Date(timeIntervalSinceNow: 0.45)
+                    }
                     Task { @MainActor in
                         self?.tick()
                     }

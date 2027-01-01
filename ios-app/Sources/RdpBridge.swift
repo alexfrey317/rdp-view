@@ -373,11 +373,16 @@ final class RdpBridge: ObservableObject {
         usedCachedCookie = false
 
         authTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.connectAttemptId == attemptId, !Task.isCancelled else { return }
+            // The initial HTTPS challenge needs no credentials. Only start the
+            // sign-in web view once the biometric check has also succeeded.
+            let vpnUser = attempt.vpn.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let unlock = attempt.ephemeralApproval == nil && !vpnUser.isEmpty && VpnVault.hasCredentials
+            let challenge = unlock ? Task { try await VpnAuthController.beginSso(gatewayURL: configuredGateway) } : nil
+            defer { challenge?.cancel() }
             do {
                 var approval = attempt.ephemeralApproval
-                let vpnUser = attempt.vpn.username.trimmingCharacters(in: .whitespacesAndNewlines)
-                if approval == nil && !vpnUser.isEmpty && VpnVault.hasCredentials {
+                if unlock {
                     guard self.connectAttemptId == attemptId else { return }
                     self.stage = .unlock
                     self.stageDetail = "Waiting for \(VpnVault.biometryLabel)…"
@@ -419,7 +424,7 @@ final class RdpBridge: ObservableObject {
                     }
                 )
                 self.activeAuthController = controller
-                let session = try await controller.authenticate()
+                let session = try await controller.authenticate(challenge: challenge?.value)
                 // The native exchange can finish after Cancel. It has issued a real session.
                 guard self.connectAttemptId == attemptId, !Task.isCancelled else {
                     self.confirmVpnLogout(sessionId: 0, gateway: session.gatewayURL, cookie: session.cookie)
