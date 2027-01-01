@@ -143,9 +143,9 @@ struct ConnectionSettingsSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
-                        if !removeTotp {
+                        if !removeTotp || usernameChanged {
                             SecureField(
-                                VpnVault.hasTotp ? "Authenticator Secret (saved — leave blank to keep)" : "Authenticator Secret (optional)",
+                                !usernameChanged && VpnVault.hasTotp ? "Authenticator Secret (saved — leave blank to keep)" : "Authenticator Secret (optional)",
                                 text: $totpSecret
                             )
                             if let totpStatus {
@@ -157,7 +157,7 @@ struct ConnectionSettingsSheet: View {
                                 .foregroundStyle(totpStatus.valid ? .green : .red)
                             }
                         }
-                        if VpnVault.hasTotp && totpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !usernameChanged && VpnVault.hasTotp && totpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Toggle("Remove saved authenticator secret", isOn: $removeTotp)
                         }
                     }
@@ -237,7 +237,7 @@ struct ConnectionSettingsSheet: View {
         cleanVpn.username = cleanVpn.username.trimmingCharacters(in: .whitespacesAndNewlines)
 
         do {
-            try await onSave(cleanLogin, cleanVpn, vpnPassword, totpSecret, removeTotp)
+            try await onSave(cleanLogin, cleanVpn, vpnPassword, totpSecret, removeTotp && !usernameChanged)
             login = cleanLogin
             vpn = cleanVpn
             dismiss()

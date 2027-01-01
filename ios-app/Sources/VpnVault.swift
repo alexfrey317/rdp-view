@@ -354,6 +354,15 @@ enum VpnVault {
             throw VpnVaultError.invalidTotp
         }
 
+        // Never carry either factor across accounts.
+        if cleanPrev.lowercased() != cleanNew.lowercased() {
+            guard !newPassword.isEmpty else {
+                throw VpnVaultError.storageFailed("Enter the new account’s VPN password.")
+            }
+            try save(account: cleanNew, password: newPassword, totpSecret: removeTotp ? "" : cleanTotp)
+            return
+        }
+
         let needExistingPassword = newPassword.isEmpty
         let needExistingTotp = !removeTotp && cleanTotp.isEmpty && hasTotp
 
