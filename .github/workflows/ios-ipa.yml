@@ -58,6 +58,9 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RDPView.app Payload/
           test -s Payload/RDPView.app/Assets.car
+          for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+            test -n "$(plutil -extract "$key" raw Payload/RDPView.app/Info.plist)"
+          done
           test "$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw Payload/RDPView.app/Info.plist)" = AppIcon
           zip -r ../RDPView.ipa Payload
 

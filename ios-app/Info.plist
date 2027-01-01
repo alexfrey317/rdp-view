@@ -44,5 +44,9 @@
     </dict>
     <key>NSFaceIDUsageDescription</key>
     <string>Unlock saved VPN credentials to connect to your workstation.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Listen when you tap the microphone to dictate a prompt in Mosaic.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Turn your speech into a draft prompt in Mosaic. Audio may be sent to Apple for recognition.</string>
 </dict>
 </plist>
