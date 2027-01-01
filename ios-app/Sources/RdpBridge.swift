@@ -52,7 +52,8 @@ final class RdpBridge: ObservableObject {
     @Published var interactiveAuthWebView: WKWebView?
     @Published var mfaCode: String?
     @Published var customError: String?
-    @Published var isSigningOutVpn: Bool = false
+    @Published private var pendingLogouts = 0
+    var isSigningOutVpn: Bool { pendingLogouts > 0 }
     @Published var signOutNotice: String?
 
     fileprivate static weak var current: RdpBridge?
@@ -61,7 +62,6 @@ final class RdpBridge: ObservableObject {
     private var authTask: Task<Void, Never>?
     private var activeAuthController: VpnAuthController?
     private var connectAttemptId: UInt64 = 0
-    private var signOutAttemptId: UInt64 = 0
     private var activeVpnGateway: String?
     private var activeVpnCookie: String?
 
@@ -180,6 +180,10 @@ final class RdpBridge: ObservableObject {
         ephemeralApproval: VpnLoginApproval? = nil,
         persistVpnSession: Bool = true
     ) {
+        // A failed workstation connection can still own a non-reusable VPN session.
+        if activeVpnCookie != nil && !self.persistVpnSession {
+            disconnect()
+        }
         connectAttemptId &+= 1
         let attemptId = connectAttemptId
         cancelInFlightAuth()
@@ -280,10 +284,7 @@ final class RdpBridge: ObservableObject {
     }
 
     private func confirmVpnLogout(sessionId: UInt64, gateway: String, cookie: String) {
-        signOutAttemptId &+= 1
-        let myId = signOutAttemptId
-        isSigningOutVpn = true
-        signOutNotice = nil
+        pendingLogouts += 1
 
         Task { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .utility) {
@@ -306,12 +307,9 @@ final class RdpBridge: ObservableObject {
                 return .failure(VpnAuthError.failed(decoded.error ?? "Gateway did not confirm sign-out."))
             }.value
 
-            guard let self, self.signOutAttemptId == myId else { return }
-            self.isSigningOutVpn = false
-            switch result {
-            case .success:
-                self.signOutNotice = nil
-            case .failure:
+            guard let self else { return }
+            self.pendingLogouts -= 1
+            if case .failure = result {
                 self.signOutNotice = "The VPN gateway didn’t confirm sign-out. Your previous session may still be active."
             }
         }
@@ -360,6 +358,9 @@ final class RdpBridge: ObservableObject {
         if rc != 0 {
             activeVpnGateway = nil
             activeVpnCookie = nil
+            if !persistVpnSession {
+                confirmVpnLogout(sessionId: 0, gateway: gateway, cookie: cookie)
+            }
             fail("Invalid VPN or workstation configuration.")
             return
         }
@@ -419,14 +420,25 @@ final class RdpBridge: ObservableObject {
                 )
                 self.activeAuthController = controller
                 let session = try await controller.authenticate()
-                guard self.connectAttemptId == attemptId else { return }
+                // The native exchange can finish after Cancel. It has issued a real session.
+                guard self.connectAttemptId == attemptId, !Task.isCancelled else {
+                    self.confirmVpnLogout(sessionId: 0, gateway: session.gatewayURL, cookie: session.cookie)
+                    return
+                }
                 self.activeAuthController = nil
                 self.activeAuthWebView = nil
                 self.interactiveAuthWebView = nil
                 self.mfaCode = nil
                 self.authTask = nil
 
-                try Task.checkCancellation()
+                // An older session can outlive the local reuse window. Retire it before
+                // replacing its only stored handle, including when switching to manual SSO.
+                if let old = VpnCookieCache.loadAnyForLogout() {
+                    self.discardCachedVpnSession()
+                    if old.cookie != session.cookie {
+                        self.confirmVpnLogout(sessionId: 0, gateway: old.gatewayURL, cookie: old.cookie)
+                    }
+                }
                 // Only cache VPN sessions whose identity was verified by automated sign-in,
                 // so a manual sign-in as a different user cannot poison the configured account's cache.
                 let cacheThisSession = attempt.persistVpnSession && !session.usedInteractiveLogin
@@ -439,6 +451,7 @@ final class RdpBridge: ObservableObject {
                         cookie: session.cookie
                     )
                     self.refreshVpnSession(for: attempt.vpn)
+                    self.persistVpnSession = self.hasWarmVpnSession
                 } else {
                     self.hasWarmVpnSession = false
                 }
