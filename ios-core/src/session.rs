@@ -670,8 +670,10 @@ async fn run_session_inner<T: RdpTransport>(
                                 .await
                                 .map_err(|e| format!("tls write response: {e}"))?;
                         }
-                        ActiveStageOutput::Terminate(_) => {
-                            return Ok(());
+                        ActiveStageOutput::Terminate(reason) => {
+                            // Explicit server termination includes login denials.
+                            // Only a transport failure should trigger reconnect.
+                            return Err(format!("RDP session ended: {reason}"));
                         }
                         _ => {}
                     }

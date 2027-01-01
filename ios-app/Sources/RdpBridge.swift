@@ -183,7 +183,8 @@ final class RdpBridge: ObservableObject {
         guard status.hasPrefix("error: ") else { return false }
         let reason = status.dropFirst(7).lowercased()
         return ["read_pdu:", "tls write", "tcp connect:", "vpn gateway tcp connect failed:",
-                "timed out connecting", "dns timeout", "virtual tcp connect failed:",
+                "vpn transport:", "vpn server unavailable:", "timed out connecting",
+                "dns timeout", "virtual tcp connect failed:",
                 "tcp connection", "vpn tcp connection", "cstp connection closed",
                 "tls handshake timed out"].contains(where: reason.hasPrefix)
     }
