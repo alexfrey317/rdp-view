@@ -145,7 +145,9 @@ impl SessionHandle {
             let mosaic = bind(mosaic_port).await?;
             let progress = bind(0).await?;
             let port = progress.local_addr().map_err(|e| e.to_string())?.port();
-            *self.ports.lock().unwrap() = Some(LocalPorts::new(mosaic, progress));
+            let ports =
+                LocalPorts::new(mosaic, progress).map_err(|e| format!("loopback bind: {e}"))?;
+            *self.ports.lock().unwrap() = Some(ports);
             self.local_port.store(port, Ordering::SeqCst);
         }
         Ok(())
@@ -314,39 +316,73 @@ type Incoming = (TcpStream, u16);
 
 // Keep accepting during an outage so requests made offline are closed, never
 // queued for a later session. Each bridge opening gets a new receiver.
-struct LocalPorts(tokio::sync::watch::Sender<Option<mpsc::Sender<Incoming>>>);
+struct LocalPorts {
+    addresses: [SocketAddr; 2],
+    route: Arc<Mutex<Option<Route>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct Route {
+    markers: [Option<std::net::TcpStream>; 2],
+    tx: mpsc::Sender<Incoming>,
+}
 
 impl LocalPorts {
-    fn new(mosaic: TcpListener, progress: TcpListener) -> Self {
-        let (tx, mut route) = tokio::sync::watch::channel::<Option<mpsc::Sender<Incoming>>>(None);
-        tokio::spawn(async move {
+    fn new(mosaic: TcpListener, progress: TcpListener) -> std::io::Result<Self> {
+        let addresses = [mosaic.local_addr()?, progress.local_addr()?];
+        let route = Arc::new(Mutex::new(None::<Route>));
+        let current = route.clone();
+        let task = tokio::spawn(async move {
             loop {
-                let (accepted, port) = tokio::select! {
-                    biased;
-                    changed = route.changed() => {
-                        if changed.is_err() { return; }
+                let (accepted, index) = tokio::select! {
+                    sock = mosaic.accept() => (sock, 0),
+                    sock = progress.accept() => (sock, 1),
+                };
+                let Ok((sock, peer)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                if let Some(route) = current.lock().unwrap().as_mut() {
+                    if let Some(marker) = &route.markers[index] {
+                        if marker.local_addr().ok() == Some(peer) {
+                            route.markers[index] = None;
+                        }
                         continue;
                     }
-                    sock = mosaic.accept() => (sock, MOSAIC),
-                    sock = progress.accept() => (sock, PROGRESS),
-                };
-                match accepted {
-                    Ok((sock, _)) => {
-                        if let Some(tx) = route.borrow().as_ref() {
-                            let _ = tx.try_send((sock, port));
-                        }
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    let _ = route.tx.try_send((sock, [MOSAIC, PROGRESS][index]));
                 }
             }
         });
-        Self(tx)
+        Ok(Self {
+            addresses,
+            route,
+            task,
+        })
     }
 
     fn attach(&self) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(64);
-        self.0.send_replace(Some(tx));
+        // A completed connect can still be invisible to nonblocking accept.
+        // Put a loopback marker in each queue before announcing readiness.
+        // Discard everything through that marker, including in-flight accepts.
+        let mut route = self.route.lock().unwrap();
+        *route = None;
+        let mut markers = [None, None];
+        for (marker, addr) in markers.iter_mut().zip(&self.addresses) {
+            let Ok(socket) = std::net::TcpStream::connect_timeout(addr, Duration::from_millis(100))
+            else {
+                return rx;
+            };
+            *marker = Some(socket);
+        }
+        *route = Some(Route { markers, tx });
         rx
+    }
+}
+
+impl Drop for LocalPorts {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -562,14 +598,19 @@ async fn run_session_inner<T: RdpTransport>(
 
     loop {
         tokio::select! {
-            Some((sock, port)) = async { incoming.as_mut()?.recv().await }, if incoming.is_some() => {
+            accepted = async { incoming.as_mut()?.recv().await }, if incoming.is_some() => {
+                let (sock, port) = accepted.ok_or("loopback accept failed")?;
                 open_stream(sock, port, next_stream_id, &streams, &out_frame_tx);
                 next_stream_id += 1;
             }
             Some(ev) = dvc_event_rx.recv() => {
                 match ev {
                     DvcEvent::Opened(cid) => {
-                        incoming = Some(handle.ports.lock().unwrap().as_ref().ok_or("session stopped")?.attach());
+                        let next = handle.ports.lock().unwrap().as_ref().ok_or("session stopped")?.attach();
+                        if next.is_closed() {
+                            return Err("loopback reconnect failed".into());
+                        }
+                        incoming = Some(next);
                         dvc_channel_id = Some(cid);
                         handle.set_status("ready");
                     }
@@ -642,6 +683,9 @@ async fn run_session_inner<T: RdpTransport>(
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod backlog_tests;
 
 #[cfg(test)]
 mod transport_tests {
