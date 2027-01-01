@@ -163,6 +163,20 @@ fn create_interface(
     iface
 }
 
+fn vpn_tcp_socket() -> TcpSocket<'static> {
+    let mut socket = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+        TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+    );
+    socket.set_nagle_enabled(false);
+    // A peer using Nagle can hold its next small RDP write until we ACK.
+    socket.set_ack_delay(None);
+
+    socket.set_keep_alive(Some(SmolDuration::from_secs(30)));
+    socket.set_timeout(Some(SmolDuration::from_secs(45)));
+    socket
+}
+
 struct ByeOutcomeGuard(Arc<SessionHandle>);
 
 impl Drop for ByeOutcomeGuard {
@@ -231,14 +245,7 @@ where
 
         bg_handle.set_status("connecting tcp");
 
-        let mut tcp_sock = TcpSocket::new(
-            TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
-            TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
-        );
-        tcp_sock.set_nagle_enabled(false);
-        tcp_sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
-        tcp_sock.set_timeout(Some(SmolDuration::from_secs(45)));
-
+        let mut tcp_sock = vpn_tcp_socket();
         let local_port = 49152 + (rand::random::<u16>() % 16383);
         if let Err(e) = tcp_sock.connect(
             iface.context(),
@@ -871,6 +878,61 @@ mod tests {
     use super::*;
     use crate::vpn::cstp::write_frame;
     use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+
+    #[test]
+    fn small_tcp_bursts_do_not_wait_for_ack_timers() {
+        let mut now = SmolInstant::ZERO;
+        let mut dev = ChannelDevice::new(1300);
+        let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, now);
+        let ip = IpAddress::Ipv4(Ipv4Addr::new(10, 200, 5, 9));
+        iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip, 24)).unwrap());
+
+        // Keep the workstation's default Nagle and delayed ACK behavior.
+        let mut server = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0; 4096]),
+            TcpSocketBuffer::new(vec![0; 4096]),
+        );
+        server.listen((ip, 3389)).unwrap();
+        let mut client = vpn_tcp_socket();
+        client.connect(iface.context(), (ip, 3389), 49152).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let client = sockets.add(client);
+        let server = sockets.add(server);
+
+        // Loop packets back with zero link latency. Advance time only when
+        // neither endpoint has a packet ready and the next write is stalled.
+        let mut pump = |now, sockets: &mut SocketSet<'_>| {
+            iface.poll(now, &mut dev, sockets);
+            while let Some(packet) = dev.pop_tx() {
+                dev.push_rx(packet);
+                iface.poll(now, &mut dev, sockets);
+            }
+        };
+        pump(now, &mut sockets);
+        for (direction, sender, receiver) in
+            [("outbound", client, server), ("inbound", server, client)]
+        {
+            let start = now;
+            for seq in 0..16 {
+                let data = [seq; 64];
+                let tcp = sockets.get_mut::<TcpSocket>(sender);
+                assert_eq!(tcp.send_slice(&data).unwrap(), data.len());
+                pump(now, &mut sockets);
+                while !sockets.get::<TcpSocket>(receiver).can_recv() {
+                    now += SmolDuration::from_millis(1);
+                    assert!((now - start).total_millis() < 1000, "TCP burst stalled");
+                    pump(now, &mut sockets);
+                }
+                let mut received = [0; 64];
+                let tcp = sockets.get_mut::<TcpSocket>(receiver);
+                assert_eq!(tcp.recv_slice(&mut received).unwrap(), data.len());
+                assert_eq!(received, data);
+            }
+            let wait_ms = (now - start).total_millis();
+            eprintln!("{direction} 16 × 64 bytes: {wait_ms} ms simulated wait");
+            assert_eq!(wait_ms, 0, "{direction} burst waited for ACKs");
+        }
+    }
 
     /// Full in-memory end-to-end test:
     /// Client `open_vpn_tcp` <-> CSTP framing <-> Mock gateway with server-side `smoltcp` TCP echo
