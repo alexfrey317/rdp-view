@@ -214,27 +214,30 @@ pub async fn logout_cstp(
     tls_config: Arc<ClientConfig>,
 ) -> Result<(), String> {
     tokio::time::timeout(LOGOUT_TIMEOUT, async {
-        let tls_stream = connect_tls_stream(gateway, tls_config).await?;
-        match cstp::connect_cstp(tls_stream, &gateway.host_header(), cookie).await {
-            Ok(mut channel) => {
-                use tokio::io::AsyncWriteExt;
-                let bye = cstp::encode_bye("User disconnected");
-                channel
-                    .stream
-                    .write_all(&bye)
-                    .await
-                    .map_err(|e| format!("failed sending VPN disconnect packet: {e}"))?;
-                channel
-                    .stream
-                    .flush()
-                    .await
-                    .map_err(|e| format!("failed flushing VPN disconnect packet: {e}"))?;
-                let _ = channel.stream.shutdown().await;
-                Ok(())
-            }
-            Err(cstp::CstpError::AuthExpired(_)) => Ok(()),
-            Err(e) => Err(e.to_string()),
+        // A flushed BYE only reached our TLS stack. Ask the gateway whether
+        // the cookie still works. Close even a second accepted tunnel with BYE.
+        for _ in 0..2 {
+            let tls_stream = connect_tls_stream(gateway, tls_config.clone()).await?;
+            let mut channel =
+                match cstp::connect_cstp(tls_stream, &gateway.host_header(), cookie).await {
+                    Ok(channel) => channel,
+                    Err(cstp::CstpError::AuthExpired(_)) => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
+                };
+            use tokio::io::AsyncWriteExt;
+            channel
+                .stream
+                .write_all(&cstp::encode_bye("User disconnected"))
+                .await
+                .map_err(|e| format!("failed sending VPN disconnect packet: {e}"))?;
+            channel
+                .stream
+                .flush()
+                .await
+                .map_err(|e| format!("failed flushing VPN disconnect packet: {e}"))?;
+            let _ = channel.stream.shutdown().await;
         }
+        Err("VPN gateway still accepted the session after logout".to_string())
     })
     .await
     .map_err(|_| "timed out contacting VPN gateway to sign out".to_string())?
@@ -529,6 +532,15 @@ mod tests {
 
     #[tokio::test]
     async fn logout_cstp_sends_bye_and_accepts_401() {
+        test_logout(true).await;
+    }
+
+    #[tokio::test]
+    async fn logout_requires_gateway_confirmation() {
+        test_logout(false).await;
+    }
+
+    async fn test_logout(confirm: bool) {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = certified.cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
@@ -574,25 +586,38 @@ mod tests {
                 "expected CSTP BYE, got {pkt:?}"
             );
 
-            // Connection 2: already-expired cookie -> 401 -> still confirmed signed out.
-            let (tcp2, _) = listener.accept().await.unwrap();
-            let mut tls2 = acceptor.accept(tcp2).await.unwrap();
-            let _ = tls2.read(&mut buf).await.unwrap();
-            tls2.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-            let _ = tls2.shutdown().await;
+            if !confirm {
+                // A locally successful write is not evidence that the session was revoked.
+                return;
+            }
+            // Confirm the active cookie is now rejected, then check an already expired one.
+            for cookie in ["active-cookie", "expired-cookie"] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n])
+                        .contains(&format!("Cookie: webvpn={cookie}"))
+                );
+                tls.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let _ = tls.shutdown().await;
+            }
         });
 
         let gw = GatewayUrl::parse(&format!("https://localhost:{}", addr.port())).unwrap();
-        logout_cstp(&gw, "active-cookie", client_cfg.clone())
-            .await
-            .unwrap();
-        logout_cstp(&gw, "expired-cookie", client_cfg)
-            .await
-            .unwrap();
+        let result = logout_cstp(&gw, "active-cookie", client_cfg.clone()).await;
+        if confirm {
+            result.unwrap();
+            logout_cstp(&gw, "expired-cookie", client_cfg)
+                .await
+                .unwrap();
+        } else {
+            assert!(result.is_err(), "logout succeeded without confirmation");
+        }
         server.await.unwrap();
     }
 }

@@ -331,8 +331,7 @@ struct VpnLogoutResponse {
     error: Option<String>,
 }
 
-/// Waits for an active session stopped by `rdpview_stop_for_logout` to confirm CSTP BYE,
-/// falling back to a short CSTP logout connection if `gateway_url` and `cookie` are provided.
+/// Let the old tunnel finish writing BYE before checking revocation with the gateway.
 ///
 /// # Safety
 /// String parameters must be null or point to valid NUL-terminated C strings.
@@ -355,13 +354,11 @@ pub unsafe extern "C" fn rdpview_vpn_confirm_logout(
     };
 
     let res: Result<(), String> = runtime().block_on(async {
-        if let Some(h) = stopping_handle
-            && h.wait_vpn_bye_confirmed(Duration::from_millis(2500)).await
-        {
-            return Ok(());
+        if let Some(h) = stopping_handle {
+            h.wait_vpn_bye_write(Duration::from_millis(2500)).await;
         }
         if raw_url.trim().is_empty() || cookie_str.trim().is_empty() {
-            return Ok(());
+            return Err("Missing gateway or session for VPN sign-out".to_string());
         }
         let gw = GatewayUrl::parse(&raw_url)?;
         let tls = vpn::platform_tls_config()?;

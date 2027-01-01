@@ -146,10 +146,10 @@ impl SessionHandle {
         self.vpn_tunnel_spawned.load(Ordering::SeqCst)
     }
 
-    pub fn mark_vpn_bye_outcome(&self, confirmed: bool) {
+    pub fn mark_vpn_bye_outcome(&self, written: bool) {
         self.vpn_bye_tx.send_if_modified(|cur| {
             if cur.is_none() {
-                *cur = Some(confirmed);
+                *cur = Some(written);
                 true
             } else {
                 false
@@ -157,7 +157,7 @@ impl SessionHandle {
         });
     }
 
-    pub async fn wait_vpn_bye_confirmed(&self, timeout: Duration) -> bool {
+    pub async fn wait_vpn_bye_write(&self, timeout: Duration) -> bool {
         let mut rx = self.vpn_bye_tx.subscribe();
         let res = tokio::time::timeout(timeout, rx.wait_for(|v| v.is_some())).await;
         matches!(res, Ok(Ok(val)) if *val == Some(true))
