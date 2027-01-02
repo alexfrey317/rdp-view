@@ -77,7 +77,7 @@ final class RdpBridge: ObservableObject {
         let username: String
         let password: String
         let vpn: VpnSettings
-        let ephemeralApproval: VpnLoginApproval?
+        var ephemeralApproval: VpnLoginApproval?
         let persistVpnSession: Bool
     }
 
@@ -289,13 +289,7 @@ final class RdpBridge: ObservableObject {
         if attempt.persistVpnSession,
            let cached = VpnCookieCache.load(forGateway: gateway, username: vpn.username) {
             hasWarmVpnSession = true
-            hasCachedVpnSession = true
-            reusedVpnSession = true
-            usedCachedCookie = true
-            stage = .tunnel
-            stageDetail = "Reusing active VPN session…"
-            record("reusing cached vpn cookie")
-            startVpnRdp(attempt, gateway: cached.gatewayURL, cookie: cached.cookie)
+            reuseVpnSession(cached, for: attempt)
             return
         }
 
@@ -400,6 +394,14 @@ final class RdpBridge: ObservableObject {
         if !hasWorkspace { prepared = Self.makeWebView() }
     }
 
+    private func reuseVpnSession(_ cached: VpnCookieCache.CachedSession, for attempt: PendingConnect) {
+        hasCachedVpnSession = true
+        reusedVpnSession = true
+        usedCachedCookie = true
+        record("reusing cached vpn cookie")
+        startVpnRdp(attempt, gateway: cached.gatewayURL, cookie: cached.cookie)
+    }
+
     private func startVpnRdp(_ attempt: PendingConnect, gateway: String, cookie: String) {
         status = "connecting vpn"
         stage = .tunnel
@@ -440,12 +442,39 @@ final class RdpBridge: ObservableObject {
 
         authTask = Task { [weak self] in
             guard let self, self.connectAttemptId == attemptId, !Task.isCancelled else { return }
-            // The initial HTTPS challenge needs no credentials. Only start the
-            // sign-in web view once the biometric check has also succeeded.
             let vpnUser = attempt.vpn.username.trimmingCharacters(in: .whitespacesAndNewlines)
             let unlock = attempt.ephemeralApproval == nil && !vpnUser.isEmpty && VpnVault.hasCredentials
-            let challenge = unlock ? Task { try await VpnAuthController.beginSso(gatewayURL: configuredGateway) } : nil
-            defer { challenge?.cancel() }
+            let controller = VpnAuthController(
+                gatewayURL: configuredGateway,
+                username: vpnUser,
+                onStatus: { [weak self] msg in
+                    guard let self, self.connectAttemptId == attemptId, self.stageDetail != msg else { return }
+                    self.record("vpn \(msg)")
+                    self.stageDetail = msg
+                },
+                onMfaCode: { [weak self] code in
+                    guard let self, self.connectAttemptId == attemptId else { return }
+                    self.mfaCode = code
+                },
+                onWebViewCreated: { [weak self] webView in
+                    guard let self, self.connectAttemptId == attemptId else { return }
+                    self.record("vpn sign-in page requested")
+                    self.activeAuthWebView = webView
+                },
+                onRequireInteractive: { [weak self] webView in
+                    guard let self, self.connectAttemptId == attemptId else { return }
+                    self.interactiveAuthWebView = webView
+                }
+            )
+            self.activeAuthController = controller
+            // Only a matching, unexpired session is worth delaying the page for.
+            let locked = unlock && attempt.persistVpnSession && !self.retriedExpiredCookie
+                ? VpnCookieCache.load(forGateway: configuredGateway, username: vpnUser, includeLocked: true) : nil
+            let page = unlock && locked == nil ? Task { try await controller.prepare() } : nil
+            defer {
+                page?.cancel()
+                controller.cancel()
+            }
             do {
                 var approval = attempt.ephemeralApproval
                 if unlock {
@@ -459,8 +488,16 @@ final class RdpBridge: ObservableObject {
                         }
                     }
                     approval = try await VpnVault.approve(account: vpnUser)
-                    guard self.connectAttemptId == attemptId else { return }
+                    guard self.connectAttemptId == attemptId, !Task.isCancelled else { return }
                     self.record("biometry approved")
+                    if let locked, locked == VpnCookieCache.load(forGateway: configuredGateway, username: vpnUser, includeLocked: true) {
+                        // Keep this approval for a single SSO fallback if the gateway rejects reuse.
+                        self.pending?.ephemeralApproval = approval
+                        self.activeAuthController = nil
+                        self.authTask = nil
+                        self.reuseVpnSession(locked, for: attempt)
+                        return
+                    }
                 }
 
                 try Task.checkCancellation()
@@ -468,29 +505,12 @@ final class RdpBridge: ObservableObject {
                 self.stage = .vpnSignIn
                 self.stageDetail = "Contacting \(attempt.vpn.displayHost)…"
 
-                let controller = VpnAuthController(
-                    gatewayURL: configuredGateway,
-                    username: vpnUser,
-                    approval: approval,
-                    onStatus: { [weak self] msg in
-                        guard let self, self.connectAttemptId == attemptId else { return }
-                        self.stageDetail = msg
-                    },
-                    onMfaCode: { [weak self] code in
-                        guard let self, self.connectAttemptId == attemptId else { return }
-                        self.mfaCode = code
-                    },
-                    onWebViewCreated: { [weak self] webView in
-                        guard let self, self.connectAttemptId == attemptId else { return }
-                        self.activeAuthWebView = webView
-                    },
-                    onRequireInteractive: { [weak self] webView in
-                        guard let self, self.connectAttemptId == attemptId else { return }
-                        self.interactiveAuthWebView = webView
-                    }
-                )
-                self.activeAuthController = controller
-                let session = try await controller.authenticate(challenge: challenge?.value)
+                if let page {
+                    try await page.value
+                } else {
+                    try await controller.prepare()
+                }
+                let session = try await controller.authenticate(approval: approval)
                 // The native exchange can finish after Cancel. It has issued a real session.
                 guard self.connectAttemptId == attemptId, !Task.isCancelled else {
                     self.confirmVpnLogout(sessionId: 0, gateway: session.gatewayURL, cookie: session.cookie)
@@ -598,7 +618,7 @@ final class RdpBridge: ObservableObject {
         let next = String(cString: raw)
 
         // If a cached VPN cookie was rejected by the gateway (401/403), transparently
-        // clear it and run a fresh Face ID + SSO sign-in once.
+        // clear it and run SSO once, keeping this attempt's approval if it has one.
         if next == "error: vpn auth expired",
            usedCachedCookie,
            !retriedExpiredCookie,
@@ -618,6 +638,10 @@ final class RdpBridge: ObservableObject {
             return
         }
 
+        if usedCachedCookie && next != "connecting" && next != "connecting vpn" {
+            pending?.ephemeralApproval?.invalidate()
+            pending?.ephemeralApproval = nil
+        }
         if status != next {
             let failed = next.hasPrefix("error")
             if next == "error: vpn auth expired" {

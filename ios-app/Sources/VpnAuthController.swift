@@ -50,10 +50,10 @@ enum VpnAuthError: LocalizedError {
 /// Drives OpenConnect aggregate-auth v2 SSO using an ephemeral WKWebView with
 /// Microsoft Entra ID JS auto-fill and automatic fallback to an interactive sheet.
 @MainActor
-final class VpnAuthController: NSObject, WKNavigationDelegate {
+final class VpnAuthController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private let gatewayURL: String
     private let username: String
-    private let approval: VpnLoginApproval?
+    private var approval: VpnLoginApproval?
     private let onStatus: (String) -> Void
     private let onMfaCode: (String?) -> Void
     private let onWebViewCreated: (WKWebView) -> Void
@@ -63,6 +63,7 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
     private var challenge: VpnSsoChallenge?
     private var allowedCookieHosts: Set<String> = []
     private var continuation: CheckedContinuation<String, Error>?
+    private var earlyResult: Result<String, Error>?
     private var pollTimer: Timer?
     private var fallbackTimer: Timer?
     private var cancelled = false
@@ -81,7 +82,6 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
     init(
         gatewayURL: String,
         username: String,
-        approval: VpnLoginApproval?,
         onStatus: @escaping (String) -> Void,
         onMfaCode: @escaping (String?) -> Void,
         onWebViewCreated: @escaping (WKWebView) -> Void,
@@ -89,21 +89,17 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
     ) {
         self.gatewayURL = gatewayURL
         self.username = username
-        self.approval = approval
         self.onStatus = onStatus
         self.onMfaCode = onMfaCode
         self.onWebViewCreated = onWebViewCreated
         self.onRequireInteractive = onRequireInteractive
     }
 
-    func authenticate(challenge prefetched: VpnSsoChallenge?) async throws -> VpnAuthSession {
-        let challenge: VpnSsoChallenge
-        if let prefetched {
-            challenge = prefetched
-        } else {
-            challenge = try await Self.beginSso(gatewayURL: gatewayURL)
-        }
+    // Load the public page during Face ID. Only authenticate() can start filling it.
+    func prepare() async throws {
+        let challenge = try await Self.beginSso(gatewayURL: gatewayURL)
         try Task.checkCancellation()
+        guard !cancelled else { throw VpnAuthError.cancelled }
         guard let loginURLString = challenge.login_url,
               let loginURL = URL(string: loginURLString),
               loginURL.scheme?.lowercased() == "https",
@@ -115,8 +111,21 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         // Capture SSO token/error cookies strictly from the resolved VPN gateway host.
         self.allowedCookieHosts = [gwHost]
 
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 740), configuration: config)
+        view.navigationDelegate = self
+        webView = view
+        onWebViewCreated(view)
+        view.load(URLRequest(url: loginURL))
+    }
+
+    func authenticate(approval: VpnLoginApproval?) async throws -> VpnAuthSession {
+        try Task.checkCancellation()
+        guard !cancelled, let challenge else { throw VpnAuthError.cancelled }
+        self.approval = approval
         onStatus(approval != nil ? "Signing in automatically…" : "Waiting for VPN sign-in…")
-        let ssoToken = try await runWebAuth(loginURL: loginURL)
+        let ssoToken = try await runWebAuth()
         try Task.checkCancellation()
 
         onStatus("Finalizing VPN session…")
@@ -138,18 +147,29 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
     /// JS auto-fill so it cannot fight user input or abort the sheet on a mistyped password/code.
     func enterInteractiveMode() {
         isInteractive = true
-        approval?.invalidate()
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
+        stopAutoFill()
         onMfaCode(nil)
-        webView?.evaluateJavaScript("if (window.__rdpviewFillTimer) { clearTimeout(window.__rdpviewFillTimer); window.__rdpviewFillTimer = 0; }", in: nil, in: .defaultClient) { _ in }
     }
 
-    func currentWebView() -> WKWebView? { webView }
+    private func stopAutoFill() {
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        guard let approval else { return }
+        approval.invalidate()
+        self.approval = nil
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "formChanged", contentWorld: .defaultClient)
+        // stopLoading() leaves page timers running.
+        webView?.evaluateJavaScript("""
+            window.__rdpviewForms?.disconnect();
+            clearTimeout(window.__rdpviewFillTimer);
+            """, in: nil, in: .defaultClient) { _ in }
+    }
+
+    func currentWebView() -> WKWebView? { continuation == nil ? nil : webView }
 
     // MARK: - Rust FFI SSO Calls
 
-    static func beginSso(gatewayURL: String) async throws -> VpnSsoChallenge {
+    private static func beginSso(gatewayURL: String) async throws -> VpnSsoChallenge {
         try Task.checkCancellation()
         return try await Task.detached(priority: .userInitiated) {
             let rawPtr = gatewayURL.withCString { rdpview_vpn_sso_begin($0) }
@@ -218,27 +238,24 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
     // MARK: - Ephemeral WKWebView Lifecycle
 
-    private func runWebAuth(loginURL: URL) async throws -> String {
+    private func runWebAuth() async throws -> String {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                guard !cancelled else {
+                if let earlyResult {
+                    cont.resume(with: earlyResult)
+                    return
+                }
+                guard !cancelled, let view = webView else {
                     cont.resume(throwing: VpnAuthError.cancelled)
                     return
                 }
                 self.continuation = cont
 
-                let config = WKWebViewConfiguration()
-                config.websiteDataStore = .nonPersistent()
-                let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 740), configuration: config)
-                view.navigationDelegate = self
-                self.webView = view
-                // Mount in a live foreground window so iOS WebKit lays out inputs and runs JS without throttling.
-                onWebViewCreated(view)
-
                 // If user has no saved VPN password in vault, show the SAML page right away.
                 if approval == nil {
                     handOffToInteractive(view)
                 } else {
+                    view.configuration.userContentController.add(self, contentWorld: .defaultClient, name: "formChanged")
                     // If auto-fill hasn't finished within 14s, present the live sheet so user can intervene.
                     fallbackTimer = Timer.scheduledTimer(withTimeInterval: 14.0, repeats: false) { [weak self] _ in
                         Task { @MainActor in
@@ -249,8 +266,7 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
                     }
                 }
 
-                // Entra swaps forms in place without firing didFinish. React quickly during
-                // the initial automated flow, then back off for interactive sign-in or MFA.
+                // Keep a fallback for cookie changes, CSS transitions and the next TOTP window.
                 let fastUntil = ProcessInfo.processInfo.systemUptime + 14
                 pollTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] timer in
                     if ProcessInfo.processInfo.systemUptime >= fastUntil {
@@ -261,7 +277,7 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
                     }
                 }
 
-                view.load(URLRequest(url: loginURL))
+                tick()
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -273,9 +289,7 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
     private func finishWebAuth(with result: Result<String, Error>) {
         pollTimer?.invalidate()
         pollTimer = nil
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
-        approval?.invalidate()
+        stopAutoFill()
 
         if let view = webView {
             view.navigationDelegate = nil
@@ -283,7 +297,14 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
         }
         webView = nil
 
-        guard let cont = continuation else { return }
+        guard let cont = continuation else {
+            // A navigation can finish before Face ID. Never cache an unverified identity.
+            if !cancelled {
+                earlyResult = result
+                isInteractive = true
+            }
+            return
+        }
         continuation = nil
         cont.resume(with: result)
     }
@@ -357,6 +378,12 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
     // MARK: - Cookie Polling & Entra ID Auto-Fill
 
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard continuation != nil, !isInteractive, let view = webView,
+              message.webView === view, message.frameInfo.isMainFrame else { return }
+        runEntraAutoFill(in: view)
+    }
+
     private func tick() {
         guard continuation != nil, let view = webView else { return }
         checkGatewayCookies(in: view)
@@ -402,6 +429,22 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
 
         let inspectJS = """
         (function() {
+            // Entra replaces forms in place. Send only a wake-up, never page contents.
+            if (!window.__rdpviewForms) {
+                var pending = false;
+                window.__rdpviewForms = new MutationObserver(function() {
+                    if (pending) return;
+                    pending = true;
+                    requestAnimationFrame(function() {
+                        pending = false;
+                        window.webkit?.messageHandlers?.formChanged?.postMessage(null);
+                    });
+                });
+                window.__rdpviewForms.observe(document, {
+                    childList: true, subtree: true, attributes: true,
+                    attributeFilter: ['class', 'style', 'hidden', 'readonly', 'disabled']
+                });
+            }
             function vis(el) {
                 if (!el) return false;
                 var s = window.getComputedStyle(el);
@@ -582,12 +625,18 @@ final class VpnAuthController: NSObject, WKNavigationDelegate {
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
             if (window.__rdpviewFillTimer) { clearTimeout(window.__rdpviewFillTimer); }
-            window.__rdpviewFillTimer = setTimeout(function() {
+            // Give the form's change handlers a turn. Wait longer only while submission is disabled.
+            var attempts = 0;
+            window.__rdpviewFillTimer = setTimeout(function submit() {
                 window.__rdpviewFillTimer = 0;
-                if (window.location.origin !== expectedOrigin) return;
+                if (window.location.origin !== expectedOrigin || !el.isConnected || el.value !== val) return;
                 var btn = document.querySelector(btnSel);
-                if (btn) btn.click();
-            }, 120);
+                if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                    btn.click();
+                } else if (++attempts < 20) {
+                    window.__rdpviewFillTimer = setTimeout(submit, 30);
+                }
+            }, 0);
             return true;
         })(expectedOrigin, sel, val, btnSel, expectedDisplayName);
         """

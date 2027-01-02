@@ -2,7 +2,9 @@
 
 Sign in to a Windows workstation from an iPhone, either over an external VPN or using the built-in userspace AnyConnect / OpenConnect VPN client. One connection serves both Mosaic and Progress. Tap with two fingers to switch app, reload or disconnect.
 
-When Built-in VPN is enabled in RDPView, the app seals the optional VPN password and authenticator TOTP secret on-device with Face ID and the Secure Enclave, signs in to the configured gateway over HTTPS + SAML SSO inside an ephemeral WKWebView, establishes a pure-Rust CSTP tunnel with a userspace `smoltcp` IPv4 stack and in-tunnel DNS resolver, and tunnels RDP directly inside the app without requiring `NEPacketTunnelProvider` or a paid Apple Developer account. RDPView can reuse an automatically authenticated session for up to 25 minutes. Manual sign-ins only last for the current connection.
+When Built-in VPN is enabled in RDPView, the app seals the optional VPN password and authenticator TOTP secret on-device with Face ID and the Secure Enclave, signs in to the configured gateway over HTTPS + SAML SSO inside an ephemeral WKWebView, establishes a pure-Rust CSTP tunnel with a userspace `smoltcp` IPv4 stack and in-tunnel DNS resolver, and tunnels RDP directly inside the app without requiring `NEPacketTunnelProvider` or a paid Apple Developer account.
+
+With saved credentials, RDPView starts loading the sign-in page during Face ID and waits for approval before filling the account. For the first 25 minutes after automatic sign-in, RDPView can reconnect without another prompt. For up to eight hours from that sign-in, Face ID lets it try the same account and gateway again. If the gateway rejects the session, sign-in continues with that approval. Reconnecting never resets the clock. Manual sign-ins last only for the current connection.
 
 Choose “Disconnect & Sign Out VPN” to clear the local session and request gateway logout. In Settings, “Clear Cached VPN Session” also works after the reuse window ends. RDPView shows a warning if it cannot confirm that the gateway rejects the old session.
 
@@ -38,6 +40,8 @@ When you need an installable build, commit and push to `main`, then run `./check
 
 The Build iOS IPA workflow produces an unsigned `RDPView.ipa` for import into LiveContainer. Use the matching Windows launcher and bridge from the same revision.
 
-With a saved sign-in the app connects as soon as it opens. WebKit starts during sign-in. When Windows advertises Suppress Output support, RDPView requests that it pause desktop graphics. The web apps use the virtual channel and never display those graphics. The console reports milliseconds since the connection attempt began. Check time to first interaction on the phone separately.
+With a saved sign-in the app connects as soon as it opens. When Windows advertises Suppress Output support, RDPView requests that it pause desktop graphics. The web apps use the virtual channel and never display those graphics. The console reports milliseconds from the start of the connection to each VPN sign-in step and workspace startup. Check time to first interaction on the phone separately.
+
+On macOS, run `bash test-vpn-signin.sh` to check page loading, cancellation, session reuse and fallback with a simulated gateway and biometric prompt.
 
 The links `rdpview://mosaic` and `rdpview://progress` pick the app. Otherwise the last app opens. For one home screen icon per app, make two Shortcuts that open those links. Inside LiveContainer, wrap each link in the app's launch URL as `&open-url=` followed by the link in Base64 (`cmRwdmlldzovL21vc2FpYw==` for Mosaic, `cmRwdmlldzovL3Byb2dyZXNz` for Progress).

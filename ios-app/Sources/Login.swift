@@ -53,7 +53,8 @@ enum VpnCookieCache {
     }
 
     private static let account = "vpn-cookie"
-    private static let maxAge: TimeInterval = 25 * 60
+    private static let warmAge: TimeInterval = 25 * 60
+    private static let maxAge: TimeInterval = 8 * 60 * 60
 
     private struct Entry: Codable {
         let gatewayURL: String
@@ -79,7 +80,7 @@ enum VpnCookieCache {
         return comps.string ?? trimmed
     }
 
-    static func load(forGateway gatewayURL: String, username: String) -> CachedSession? {
+    static func load(forGateway gatewayURL: String, username: String, includeLocked: Bool = false) -> CachedSession? {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wantedKey = canonicalGatewayKey(gatewayURL)
         guard let data = try? LoginStore.readRaw(account),
@@ -89,7 +90,7 @@ enum VpnCookieCache {
         let savedUser = (entry.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard canonicalGatewayKey(entry.gatewayURL) == wantedKey,
               savedUser == cleanUser,
-              Date().timeIntervalSince(entry.savedAt) < maxAge,
+              (0..<(includeLocked ? maxAge : warmAge)).contains(Date().timeIntervalSince(entry.savedAt)),
               !entry.cookie.isEmpty else {
             return nil
         }
@@ -100,7 +101,7 @@ enum VpnCookieCache {
     }
 
     /// Loads any stored session cookie regardless of local reuse `maxAge`, so sign-out still
-    /// attempts gateway revocation for sessions past the 25-minute reuse window.
+    /// attempts gateway revocation for sessions past the reuse window.
     static func loadAnyForLogout() -> CachedSession? {
         guard let data = try? LoginStore.readRaw(account),
               let entry = try? JSONDecoder().decode(Entry.self, from: data),
